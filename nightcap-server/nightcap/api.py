@@ -29,14 +29,14 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException
 
-from . import (schema, accounts, adminpin, aiostreams, appupdate, devices, filetracks, playlinks, discovery, home, livetv, moving, owner, pages, playback, playon, profiles, recommend, refresh,
+from . import (schema, accounts, adminpin, appupdate, devices, extensions, filetracks, playlinks, discovery, home, livetv, moving, owner, pages, party, playback, playon, profiles, recommend, refresh,
                search, send, sources, store, tries, watching, widgets)
 from .cache import cached, changed
 from .version import VERSION
 from .ai import AIUnavailable, usable as ai_usable, usage_summary
 from .config import MAX_BODY_BYTES, MAX_IMPORT_BYTES, MODE, OPEN_JOIN, S, SERVER_NAME, WEB_DIR, PUBLIC_URL, limits
 from .context import me, set_profile
-from .errors import Forbidden, NotFound
+from .errors import Forbidden, NotFound, Unavailable
 
 log = logging.getLogger(__name__)
 
@@ -72,14 +72,35 @@ class Problem(Exception):
 
 
 async def started(app):
+    # (Players' asks for more sources are held open up to playback.poll_wait_seconds: room for them, so a
+    # playback link never queues behind them.)
+    import anyio
+    anyio.to_thread.current_default_thread_limiter().total_tokens = S.advanced.pools.request_threads
     # The database's tables first, if this version changed them (schema.py).
     await run_in_threadpool(schema.apply)
+    # The optional extensions (extensions.py), before any request needs them.
+    await run_in_threadpool(extensions.load)
     # Nothing else starts: all work is done as a device asks for it (see refresh.py).
     discovery.start()
-    # (Only a warning in the logs if Nightcap's AIOStreams isn't the tested version; nothing waits for it.)
-    aiostreams.check_version()
+    # (What's wrong with the server's party relay, if anything, said now rather than at the first party.)
+    await run_in_threadpool(party.check_at_start)
     yield
 
+
+class _NoTickets(logging.Filter):
+    """The access log without the extension web files' tickets: their whole query (?…), however the
+    ticket is written in it (t=, %74=…), so whoever reads the log can't use one."""
+    TICKET = re.compile(r"(/app/extensions/[^?]*\?).*", re.S)
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(self.TICKET.sub(r"\1…", a) if isinstance(a, str) else a for a in record.args)
+        elif isinstance(record.msg, str):
+            record.msg = self.TICKET.sub(r"\1…", record.msg)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_NoTickets())
 
 app = FastAPI(title="Nightcap", docs_url=None, redoc_url=None, openapi_url=None, lifespan=started)
 # Answers of a kilobyte or more go out gzipped to whatever takes it (the TV's client does, by itself):
@@ -87,7 +108,7 @@ app = FastAPI(title="Nightcap", docs_url=None, redoc_url=None, openapi_url=None,
 # (Content-Encoding) and is left alone: the web app's files (web_app), a households file (export).
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 # No CORS: the TV is an app and the web app is served from here, so no other website may call this
-# server from a visitor's browser.
+# server from a visitor's browser. Except the playback links (/s/{token}/{n}, see security_headers).
 
 # Browser protections, on every answer (the TV ignores them). No other site may show these pages in
 # a frame; the web app's scripts come only from here. Pictures, video and subtitles come from many
@@ -102,7 +123,8 @@ CSP = "; ".join([
     "img-src 'self' data: blob: https: http:", "media-src 'self' blob: https: http:",
     # (blob: is only the page's own: a Live TV stream's playlist made in the page, as a household's
     # own stream handler may do, which the player then loads.)
-    "connect-src 'self' blob: https: http:", "object-src 'none'", "base-uri 'self'", "form-action 'self'",
+    # (wss: and ws: are a watch party's relay, which the web app talks to over a WebSocket.)
+    "connect-src 'self' blob: https: http: wss: ws:", "object-src 'none'", "base-uri 'self'", "form-action 'self'",
     "frame-ancestors 'none'",
 ])
 # The web app's pages (/app/) and the Samsung/LG TV app's (/app/tv/) also play in YouTube's own player:
@@ -121,11 +143,36 @@ SECURITY_HEADERS = {
 }
 
 
+# In a live watch party a friend's web app, served by their own household's server, asks the host's
+# server where a channel's playback link leads. These are bearer links (the token is the key, no
+# cookies), so any website may ask: every answer says so, and the browser's preflight is answered here.
+PLAYBACK_LINK = re.compile(r"/s/[^/]+/[^/]+")
+LINK_CORS = {"Access-Control-Allow-Origin": "*"}
+LINK_PREFLIGHT = {**LINK_CORS, "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                  "Access-Control-Allow-Headers": "X-Where, Range", "Access-Control-Max-Age": "600"}
+
+
 @app.middleware("http")
 async def security_headers(request, call_next):
-    response = await call_next(request)
+    link = PLAYBACK_LINK.fullmatch(request.url.path) is not None
+    if link and request.method == "OPTIONS":
+        response = Response(status_code=204, headers=LINK_PREFLIGHT)
+    elif link:
+        try:
+            response = await call_next(request)
+        except Exception:
+            # (Answered here rather than by the server's own 500, so a browser can read it too.)
+            log.exception("Playback link failed")
+            response = error("playback link failed", 500)
+        for name, value in LINK_CORS.items():
+            response.headers.setdefault(name, value)
+    else:
+        response = await call_next(request)
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
+    # (A household route given a wrong owner key took it as none: the app is told, to stop sending it.)
+    if getattr(request.state, "owner_key_refused", False):
+        response.headers["X-Owner-Key"] = "refused"
     return response
 
 
@@ -154,6 +201,12 @@ async def on_forbidden(request, e):
     return error(str(e), 403)
 
 
+@app.exception_handler(Unavailable)
+async def on_unavailable(request, e):
+    body = {"error": str(e), **({"reason": e.reason} if e.reason else {})}
+    return answer(body, 503, headers={"Retry-After": "60"})
+
+
 @app.exception_handler(HTTPException)
 async def on_http(request, e):
     return error("not found" if e.status_code == 404 else str(e.detail), e.status_code, max_age=120 if e.status_code == 404 else 0)
@@ -179,13 +232,35 @@ async def for_device(request: Request):
     return await run_in_threadpool(_device, request)
 
 
+def _as_owner(request):
+    """Whether the request carries the server's owner key (X-Owner-Key), checked as the owner's own pages
+    check it (wrong ones counted per address, as there). False when it carries none, or a wrong one:
+    never a refusal of its own, so a stale key leaves the household's admin PIN working as before. The
+    owner, signed in on a device of a household and acting as its admin profile, needs no admin PIN:
+    the owner key is the stronger proof. (The household's own PIN is never set or entered with it.)"""
+    key = request.headers.get("X-Owner-Key")
+    if not key:
+        return False
+    try:
+        owner.check(key, tries.address(request))
+    except (Forbidden, owner.TooManyTries):
+        # (Said on the answer, X-Owner-Key: refused, so the app stops sending it: each one is counted.)
+        request.state.owner_key_refused = True
+        return False
+    return True
+
+
 def _admin_device(request):
     """The device, acting as its household's admin profile (X-Profile) with an admin session the
-    PIN unlocked (X-Admin-Session, see adminpin.py). Naming the admin profile alone isn't enough."""
+    PIN unlocked (X-Admin-Session, see adminpin.py), or with the server's owner key (_as_owner).
+    Naming the admin profile alone isn't enough."""
     device = _device(request)
     named = request.headers.get("X-Profile")
     if not named or not _profile_in(named, device["account_id"])["is_admin"]:
         raise Forbidden("Only the household's admin profile can do that")
+    if _as_owner(request):
+        log.info("The server owner acts as the admin of household %s", device["account_id"])
+        return device
     try:
         adminpin.require(device["id"], named, request.headers.get("X-Admin-Session"))
     except adminpin.PinNeeded:
@@ -486,18 +561,26 @@ def searched(body: Searched = parsed(Searched)):
 
 @app.get("/launcher/play/{ctype}/{vid}.json", dependencies=[Profile])
 def play(request: Request, ctype: Literal["movie", "series"], vid: str, binge: str | None = None, more: bool = False,
-         audio: str | None = Query(None, pattern=r"^(\*|[a-z]{2,3})?$"), device=Device):
+         audio: str | None = Query(None, pattern=r"^(\*|[a-z]{2,3})?$"), all: bool = False,
+         again: str | None = Query(None, max_length=64), pending: int = Query(0, ge=0, le=100), device=Device):
     """Ranked streams and subtitles for the Nightcap player, with this device's playback links in
     place of the add-ons' own (see playlinks.py). Never kept by a cache. more=1: every source,
     when the answer said there are more (moreSources). audio: the language picked in the player ("hi"),
-    or * for the one saved for this title: its files first."""
+    or * for the one saved for this title: its files first. all=1: not answered at the first stream that
+    matches (a watch party's check and its player: the room hears of every file this household has).
+    The answer says how many add-ons are still answering ("pending"): the player asks again with
+    again=<its linksToken>&pending=<that number>, held until one more has answered (at most
+    playback.poll_wait_seconds), and gets the whole list again under the same token (the links it has
+    keep their numbers)."""
     vid = unquote(vid)
     if not re.match(VIDEO_ID, vid):
         return error("bad id", 400)
     try:
-        info = playback.play_info(ctype, vid, binge, more, audio)
+        if again:
+            playback.wait_for_more(vid, pending, playback.POLL_WAIT_S)
+        info = playback.play_info(ctype, vid, binge, more and not again, audio, every_addon=all, again=bool(again))
         base = PUBLIC_URL or str(request.base_url).rstrip("/")
-        return JSONResponse(playlinks.issue(info, device["account_id"], device["id"], base),
+        return JSONResponse(playlinks.issue(info, device["account_id"], device["id"], base, token=again),
                             headers={"Cache-Control": "no-store"})
     except Exception:
         log.exception("Streams failed for %s", vid)
@@ -527,9 +610,6 @@ def playback_link(request: Request, token: str, n: int):
         target, direct = playlinks.where(token, n, request.url.query, newer=newer)
     except playlinks.Expired:
         return error("This playback link has expired", 410, headers={"X-Link-Expired": "1"})
-    except playlinks.Starting:
-        # (Nightcap's AIOStreams after a cold start: the player waits and asks again, same file.)
-        return error("Starting up, try again in a moment", 503, headers={**plain, "Retry-After": "5", "X-Starting": "1"})
     except playlinks.Busy as e:
         if not e.until:
             # (Busy about this one file: worth one more try in a moment.)
@@ -577,29 +657,45 @@ AUDIO_CHECK_SECONDS = S.advanced.timeouts.audio_check_seconds
 class AudioCheck(Model):
     # The device's own playback links ({server}/s/{token}/{n}) for the versions to look in.
     links: list[str] = Field(min_length=1, max_length=AUDIO_CHECK_MOST)
+    # Each link followed again, not where it led last: a version about to be switched to (the Android TV).
+    fresh: bool = False
 
 
 @app.post("/launcher/audio-languages", dependencies=[Profile])
 def audio_languages(body: AudioCheck = parsed(AudioCheck), device=Device):
-    """The audio languages each version really has, read from the start of its file (its track list,
-    not its file name), for a viewer who picked a language the playing one hasn't: two-letter codes in
-    track order ("und" for a track that doesn't say; a track named "Hindi" with no language is "hi"),
-    or null where it couldn't be read. Nothing is kept."""
+    """What each version really is, for a viewer who picked a language the playing one hasn't, read from
+    the start of its file; with fresh, its link followed again (so a file about to be switched to is still
+    the file now, not an error clip or a sample in its place). Three lists in the links' order:
+    languages: its audio tracks' two-letter codes in track order ("und" for a track that doesn't say; a
+    track named "Hindi" with no language is "hi"), null where they couldn't be read; seconds: how long
+    it runs, null when not known; why: null when it was read, else why not ("busy", "preparing",
+    "refused", "gone", "expired", "unreadable"). Nothing is kept."""
     def check(link):
         m = re.search(r"/s/([A-Za-z0-9_-]{16,64})/(\d{1,4})$", link)
         if not m:
-            return None
+            return None, None, "expired"
         try:
-            read = playlinks.reader(m.group(1), int(m.group(2)), device["account_id"], AUDIO_CHECK_SECONDS)
-            return filetracks.audio_languages(read)
-        except (playlinks.Expired, playlinks.Unavailable):
-            return None
+            read = playlinks.reader(m.group(1), int(m.group(2)), device["account_id"], AUDIO_CHECK_SECONDS, fresh=body.fresh)
+            info = filetracks.file_info(read)
+            return info["audio"], info["seconds"], None if info["audio"] is not None or info["seconds"] is not None else "unreadable"
+        except playlinks.Expired:
+            return None, None, "expired"
+        except playlinks.Busy:
+            return None, None, "busy"
+        except playlinks.Preparing:
+            return None, None, "preparing"
+        except playlinks.Refused:
+            return None, None, "refused"
+        except playlinks.Gone:
+            return None, None, "gone"
+        except playlinks.Unavailable:
+            return None, None, "unreadable"
         except Exception:
             log.exception("Couldn't read a file's audio tracks")
-            return None
+            return None, None, "unreadable"
     with ThreadPoolExecutor(len(body.links)) as pool:
         found = list(pool.map(check, body.links))
-    return answer({"languages": found})
+    return answer({"languages": [f[0] for f in found], "seconds": [f[1] for f in found], "why": [f[2] for f in found]})
 
 
 class Position(Source):
@@ -819,7 +915,10 @@ def who_is_watching(request: Request):
     account = _household(request)
     named = request.headers.get("X-Profile")
     p = store.profile(named) if named else None
-    return answer(profiles.profile_list(account, p["id"] if p and p["account_id"] == account else None))
+    found = profiles.profile_list(account, p["id"] if p and p["account_id"] == account else None)
+    # (Which household this device's key is for: a browser that keeps several tells them apart.)
+    household = store.account(account)
+    return answer({**found, "household": {"id": str(account), "name": household["name"] if household else None}})
 
 
 @app.get("/launcher/profile.json", dependencies=[Profile])
@@ -856,6 +955,48 @@ def remove_profile(body: Remove = parsed(Remove)):
 def change_account(body: dict = Body):
     """The account's time zone, country, location and monthly AI limit (admin only)."""
     return answer({"settings": profiles.change_account(body)})
+
+
+# ---------- Watch parties ----------
+# Any profile of the household: the relays it joins parties on are everyone's, and anyone may start one.
+
+@app.get("/launcher/party/relays", dependencies=[Profile])
+def party_relays():
+    """{"relays": [{url, name, home}], "host": {url, name, home} | null}: the household's relays to join
+    parties on, and this server's own (where its parties start)."""
+    return answer(party.relays_page(accounts.account_id()))
+
+
+async def relays_body(request: Request):
+    """The PUT's JSON object, or the Problem with it (answered with "index" like every refusal of a list)."""
+    try:
+        return await json_body(request)
+    except Problem as e:
+        return e
+
+
+@app.put("/launcher/party/relays", dependencies=[Profile])
+def save_party_relays(body: dict | Problem = Depends(relays_body)):
+    """{"relays": [{url, name?}]}: the household's whole list (at most 5), saved; answers the list as
+    GET does, with "warnings" for new relays that didn't answer as one (saved all the same). A relay not
+    allowed: 400 {error, index}; more than 10 saves a minute: 429."""
+    if isinstance(body, Problem):
+        return answer({"error": str(body), "index": None}, body.status, headers=body.headers)
+    try:
+        return answer(party.save_relays(accounts.account_id(), body))
+    except party.BadRelay as e:
+        return answer({"error": str(e), "index": e.index}, 400)
+    except party.TooManySaves:
+        return error("Too many changes. Wait a minute, then try again.", 429, headers={"Retry-After": "60"})
+
+
+@app.post("/launcher/party/ticket", dependencies=[Profile])
+def party_ticket():
+    """{"ticket", "expiresAt", "relay"}: lets a TV start one party room on this server's relay (for 5 minutes);
+    with "relay", the relay it's for (where the TV starts it); 503 {"error": "not_setup"} when the server
+    has no party relay."""
+    made = party.ticket(accounts.account_id())
+    return answer(made) if made else error("not_setup", 503)
 
 
 @app.get("/stats.json", dependencies=[Profile, Admin])
@@ -952,7 +1093,9 @@ def join(request: Request, body: Joining = parsed(Joining)):
     except accounts.TooManyTries:
         return error("Too many wrong codes. Try again in a few minutes.", 429)
     log.info("A %s (%s) joined %s", body.kind, body.device or "unnamed", household["name"])
-    return answer({"household": household, "key": key})
+    # (A long-unused browser removed to make room for it: its name, for the app to say.)
+    made_room = household.pop("madeRoom", None)
+    return answer({"household": household, "key": key, **({"madeRoom": made_room} if made_room else {})})
 
 
 # ---------- The household: its devices, sources and keys ----------
@@ -965,15 +1108,21 @@ class Pin(Model):
 
 @app.get("/household/admin.json", dependencies=[Profile])
 def admin_status(request: Request, device=Device):
-    """{"pinSet", "unlocked"}: whether the admin profile has a PIN, and whether this device is
-    unlocked now (the admin profile only)."""
-    return answer(adminpin.status(device["id"], me(), request.headers.get("X-Admin-Session")))
+    """{"pinSet", "unlocked", "owner"?}: whether the admin profile has a PIN, and whether this device is
+    unlocked now (the admin profile only); with the owner key, unlocked as the owner ("owner": true)."""
+    found = adminpin.status(device["id"], me(), request.headers.get("X-Admin-Session"))
+    if store.profile(me())["is_admin"] and _as_owner(request):
+        found = {**found, "unlocked": True, "owner": True}
+    return answer(found)
 
 
 @app.post("/household/admin/unlock", dependencies=[Profile])
-def admin_unlock(body: Pin = parsed(Pin), device=Device):
+def admin_unlock(request: Request, body: Pin = parsed(Pin), device=Device):
     """{pin}: an admin session for this device ({"session", "expiresIn"}). Wrong: 403 with how many
-    tries are left; too many: 429 with how long it's locked."""
+    tries are left; too many: 429 with how long it's locked. Not with the owner key: the owner needs no
+    PIN, and their tries mustn't lock the household's admin out."""
+    if _as_owner(request):
+        return error("The server owner needs no admin PIN", 403)
     try:
         return answer(adminpin.unlock(device["id"], me(), body.pin))
     except adminpin.PinNeeded:
@@ -988,7 +1137,10 @@ def admin_unlock(body: Pin = parsed(Pin), device=Device):
 @app.post("/household/admin/pin", dependencies=[Profile])
 def admin_set_pin(request: Request, body: Pin = parsed(Pin), device=Device):
     """{pin}: sets the admin profile's PIN (the first one freely, a new one only while unlocked).
-    Every other admin session ends; answers a new one for this device."""
+    Every other admin session ends; answers a new one for this device. Not with the owner key: a
+    household's PIN is its admin's own (the owner can reset it on the owner's page)."""
+    if _as_owner(request):
+        return error("A household's admin PIN is set by its admin", 403)
     return answer(adminpin.set_pin(device["id"], me(), body.pin, request.headers.get("X-Admin-Session")))
 
 
@@ -1006,6 +1158,8 @@ def _unlocked_admin(request, device):
     p = store.profile(named) if named else None
     if not p or p["account_id"] != device["account_id"] or not p["is_admin"]:
         return False
+    if _as_owner(request):
+        return True
     # (Checked, not renewed: the Devices panel asks every 20 seconds, which mustn't keep admin unlocked.)
     return adminpin.unlocked(device["id"], named, request.headers.get("X-Admin-Session"))
 
@@ -1088,6 +1242,18 @@ def device_code(device_id: str, device=Admin):
     return _made(made)
 
 
+class Unused(Model):
+    days: int = Field(ge=S.household.remove_unused_min_days, le=3650)
+
+
+@app.post("/household/devices/remove-unused")
+def remove_unused_devices(body: Unused = parsed(Unused), device=Admin):
+    """{days}: removes the household's TVs and browsers not used for that many days (at least
+    household.remove_unused_min_days), never the one asking nor one with a code of its own to join again;
+    their keys stop working at once. {"removed": their names}."""
+    return answer({"removed": devices.remove_unused(device["account_id"], body.days, device["id"])})
+
+
 @app.post("/household/devices/{device_id}/remove")
 def remove_device(device_id: str, device=Admin):
     """Removes a TV or browser: its key stops working at once."""
@@ -1111,16 +1277,9 @@ class Address(Model):
     url: str | None = Field(None, max_length=2000)
 
 
-@app.post("/household/sources/aiostreams")
-def set_aiostreams(body: Address = parsed(Address), device=Admin):
-    """The AIOStreams address ({"url": null} removes it)."""
-    sources.set_aiostreams(device["account_id"], body.url)
-    return answer(sources.overview(device["account_id"]))
-
-
 @app.post("/household/sources/addons/{kind}")
 def add_addon(kind: Literal["stream", "subtitle"], body: Address = parsed(Address), device=Admin):
-    """Adds an extra stream add-on or a subtitle add-on."""
+    """Adds a stream add-on or a subtitle add-on."""
     sources.add_addon(device["account_id"], kind, body.url)
     return answer(sources.overview(device["account_id"]))
 
@@ -1128,18 +1287,6 @@ def add_addon(kind: Literal["stream", "subtitle"], body: Address = parsed(Addres
 @app.post("/household/sources/addons/{kind}/{addon_id}/remove")
 def remove_addon(kind: Literal["stream", "subtitle"], addon_id: str, device=Admin):
     sources.remove_addon(device["account_id"], kind, addon_id)
-    return answer(sources.overview(device["account_id"]))
-
-
-class DebridKey(Model):
-    key: str | None = Field(None, max_length=300)
-
-
-@app.post("/household/sources/debrid/{service}")
-def set_debrid_key(service: str, body: DebridKey = parsed(DebridKey), device=Admin):
-    """A debrid service's key ({"key": null} removes it): the household's setup in Nightcap's own
-    AIOStreams is made or updated with it (see sources.set_debrid)."""
-    sources.set_debrid(device["account_id"], service, body.key)
     return answer(sources.overview(device["account_id"]))
 
 
@@ -1174,7 +1321,7 @@ def ai_models(body: AIModels = parsed(AIModels), device=Admin):
 
 
 class SourceTest(Model):
-    what: Literal["aiostreams", "stream", "subtitle", "ai"]
+    what: Literal["stream", "subtitle", "ai"]
     id: str | None = None
     url: str | None = Field(None, max_length=2000)
     provider: str | None = None
@@ -1238,12 +1385,13 @@ def livetv_favourite(body: ChannelPick = parsed(ChannelPick), device=Device):
 
 
 @app.get("/livetv/play/{channel}.json", dependencies=[Profile])
-def livetv_play(request: Request, channel: str, device=Device):
-    """A channel's streams, best first, as this device's playback links (like a title's, see play)."""
+def livetv_play(request: Request, channel: str, preview: bool = False, device=Device):
+    """A channel's streams, best first, as this device's playback links (like a title's, see play).
+    [preview]: for a page's muted preview (its list isn't read again first: not waited for)."""
     if not re.match(CHANNEL_ID, channel):
         return error("bad id", 400)
     base = PUBLIC_URL or str(request.base_url).rstrip("/")
-    return JSONResponse(livetv.play(device["account_id"], channel, device["id"], base),
+    return JSONResponse(livetv.play(device["account_id"], channel, device["id"], base, fresh=not preview),
                         headers={"Cache-Control": "no-store"})
 
 
@@ -1348,9 +1496,39 @@ def owner_households():
 @app.get("/server/version.json", dependencies=[Owner])
 def owner_version():
     """This server's version and the newest out ({"version", "latest", "update"}): the owner's page
-    says when there's a newer image to pull. With "aiostreams" ({"version", "tested", "ok"}, or None
-    without one): whether Nightcap's AIOStreams is the version its household template was tested on."""
-    return answer({**appupdate.server_status(VERSION), "aiostreams": aiostreams.status()})
+    says when there's a newer image to pull."""
+    return answer(appupdate.server_status(VERSION))
+
+
+class RelayCode(Model):
+    code: str = Field(max_length=party.MOST_CODE + 200)
+
+
+@app.get("/server/party/relay.json", dependencies=[Owner])
+def owner_party_relay():
+    """This server's party relay ({"relay": {"url", "name", "home", "relayId", "keyId"} or null, "note"}),
+    never its secret."""
+    return answer(party.owner_page())
+
+
+@app.post("/server/party/relay", dependencies=[Owner])
+def owner_save_party_relay(body: RelayCode = parsed(RelayCode)):
+    """{"code": a relay's connection code}: checked (an https relay is asked, and must have the code's relay
+    id), saved as this server's relay; answers as GET. 400 {error} saying what's wrong; 429 past 10 a minute."""
+    try:
+        return answer(party.save_server_relay(body.code))
+    except party.BadRelay as e:
+        return error(str(e), 400)
+    except party.TooManySaves:
+        return error("Too many changes. Wait a minute, then try again.", 429, headers={"Retry-After": "60"})
+    except KeyError:
+        return error("This server has no SECRETS_KEY, so it can't keep the relay's secret.", 503)
+
+
+@app.post("/server/party/relay/delete", dependencies=[Owner])
+def owner_delete_party_relay():
+    """No party relay: TVs start no parties (they may still join them on the households' own relays)."""
+    return answer(party.delete_server_relay())
 
 
 class NewHousehold(Model):
@@ -1501,6 +1679,17 @@ def play_status(request_id: int, device=Device):
     return answer({"status": playon.status(device["account_id"], request_id)})
 
 
+@app.get("/extensions/ticket.json", dependencies=[Device])
+def extension_ticket():
+    """{"ticket", "expiresAt" (ms since 1970)}: for the device to load the server's extension web files
+    with (/app/extensions/{name}.js?t=<ticket>), for S.extensions.ticket_seconds. Given whether or not
+    there are any (the file itself says: 404). 503 without SECRETS_KEY."""
+    given = extensions.ticket()
+    if not given:
+        return error("This server has no SECRETS_KEY, so it can't give tickets.", 503)
+    return answer({"ticket": given, "expiresAt": int(given.partition(".")[0]) * 1000})
+
+
 @app.get("/launcher/app.json")
 def app_update(abi: str = Query("armeabi-v7a", pattern="^(armeabi-v7a|arm64-v8a)$"), device=Device):
     """The newest Android TV app for this TV's processor kind ({"versionCode", "versionName", "size"}),
@@ -1568,7 +1757,28 @@ def _send_web(request, found, cache):
 
 # Where the built files are: a missing one there is missing (404), never the app's page, which a
 # browser would take for a script (an open tab of an older build asking for a file a deploy took away).
-_WEB_FILES = ("assets/", "tv/assets/", "fonts/", "brand/", "avatars/")
+_WEB_FILES = ("assets/", "tv/assets/", "fonts/", "brand/", "avatars/", "extensions/", "tv/extensions/")
+
+
+# A file the server's extensions give the apps (extensions.py: the bundle's web/name.js), for them to load
+# as they run, with a ticket from /extensions/ticket.json (?t=): without one, an old one or no such file,
+# 404 (never 401: it doesn't say whether there is one). With a good ticket while the extensions are
+# still being loaded, 503: try again soon. Both apps load it from this server (the web app, and the
+# Samsung/LG one at /app/tv/), so no other website may. Never kept by the browser: each ticket is a
+# new address anyway.
+@app.get("/app/extensions/{name}.js", include_in_schema=False)
+def extension_web_file(name: str, t: str = ""):
+    if not extensions.ticket_ok(t):
+        return error("not found", 404)
+    found = extensions.web_file(name)
+    if not found:
+        if extensions.waiting():
+            return error("not loaded yet: try again soon", 503, headers={"Retry-After": "60"})
+        return error("not found", 404)
+    # (Its bytes, not a file answer: that would add an ETag and Last-Modified, for a browser to keep it by.)
+    with open(found, "rb") as f:
+        body = f.read()
+    return Response(body, media_type="text/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/app/{path:path}", include_in_schema=False)

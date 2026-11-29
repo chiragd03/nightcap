@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A watch party toast in the player: the player's dark glass, round-ended. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <corners android:radius="20dp" />
+    <gradient android:angle="270" android:startColor="#E6182030" android:endColor="#E00C111C" />
+    <stroke android:width="0.8dp" android:color="#2EFFFFFF" />
+</shape>

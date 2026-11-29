@@ -91,4 +91,6 @@ dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     // Plain JVM tests of the player's rules (PlayOrder): ./gradlew :app:testDebugUnitTest
     testImplementation("junit:junit:4.13.2")
+    // (The real org.json for tests of code that reads the server's answers; the app uses Android's own.)
+    testImplementation("org.json:json:20240303")
 }

@@ -77,6 +77,7 @@ Run `nightcap` again any time to see the server's status and logs, and to update
 - **Households and profiles.** Up to six profiles per household, each with its own history, languages and picks. One server can hold several households.
 - **Smart Search.** Type a feeling, like "robots and big ideas", and get picks, each with its reason.
 - **Play on TV.** Pick a film on your phone or laptop and press *Play on TV*. The TV asks once, then plays.
+- **Watch party.** Watch with friends in other homes: send a 6-digit code, and a 3, 2, 1 starts every screen together. Each home plays its own copy, so no video goes between homes. Up to 10 screens, on any of the apps.
 - **Live TV.** Your channel lists in one guide with logos and a live preview, events with more than one camera, and channel up and down on the remote.
 - **A player that heals itself.** Sources are ranked by language and quality, dead files are skipped in seconds, and it picks up from the same second if a stream drops.
 - **Bring your own AI, optional.** Add an AI key for picks and Smart Search, with a monthly limit you set. Nightcap works without one too.
@@ -89,14 +90,13 @@ Run `nightcap` again any time to see the server's status and logs, and to update
 Nightcap doesn't host, sell or stream any films. What it plays comes from the sources your household sets up:
 
 1. **Add-ons.** Any add-on in the open Stremio add-on format: paste its address and press *Test*. Up to 20 for streams and 20 for subtitles.
-2. **Services you already use.** If you have an account with a link service, paste its key once and Nightcap sets up the rest for the household.
-3. **Your own.** The add-on format is open, so anything you have the right to share, like your own media server, can become a source.
+2. **Your own.** The add-on format is open, so anything you have the right to share, like your own media server, can become a source. The setup tool can also run your own add-ons next to your server.
 
 Only add sources you have the right to use.
 
 ## The code
 
-This repository has the server ([`nightcap-server`](nightcap-server), Python), the web app with the Samsung/LG TV app ([`nightcap-web`](nightcap-web), React and TypeScript), the setup tool ([`nightcap-setup`](nightcap-setup), Go), the Android TV app ([`nightcap-tv`](nightcap-tv), Kotlin) and the Samsung/LG launcher ([`nightcap-tvweb`](nightcap-tvweb)). Each folder's README says how to run, build and test it. The setup tool and the TV apps' packages also come ready-built in [Releases](https://github.com/chiragd03/nightcap/releases).
+This repository has the server ([`nightcap-server`](nightcap-server), Python), the web app with the Samsung/LG TV app ([`nightcap-web`](nightcap-web), React and TypeScript), the setup tool ([`nightcap-setup`](nightcap-setup), Go), the Android TV app ([`nightcap-tv`](nightcap-tv), Kotlin) the Samsung/LG launcher ([`nightcap-tvweb`](nightcap-tvweb)) and the watch party relay ([`nightcap-party`](nightcap-party), TypeScript). Each folder's README says how to run, build and test it. The setup tool and the TV apps' packages also come ready-built in [Releases](https://github.com/chiragd03/nightcap/releases).
 
 ## Roadmap, contributing and help
 

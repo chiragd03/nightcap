@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The host's crown: a lamp-gold disc with the crown on it. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><shape android:shape="oval"><solid android:color="#F6B73C" /></shape></item>
+    <item android:drawable="@drawable/ic_party_crown" android:top="4dp" android:bottom="4dp" android:left="4dp" android:right="4dp" />
+</layer-list>

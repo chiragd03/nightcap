@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { openParty } from '../party/open'
+import { useCanHost, usePartyNow } from '../party/lite'
+import { useWatchTogether } from '../party/together'
+import Icon from '../ui/Icon'
 import * as api from '../api'
 import { useIsFront, useKeys, useNav, useOnFront } from '../nav'
 import * as pages from '../pages'
@@ -48,6 +52,9 @@ export default function Title({ kind, id, name, source = { origin: 'direct' } }:
   latestPage.current = page
   const isTitle = kind === 'movie' || kind === 'series'
   const path = pages.pagePath(kind, id)
+  const canHost = useCanHost()
+  const partyNow = usePartyNow()
+  const together = useWatchTogether()
 
   // The rows: the page's sections, then "More like this" (title pages).
   const rows: RowOf<Card>[] = page ? [...page.sections] : []
@@ -313,7 +320,52 @@ export default function Title({ kind, id, name, source = { origin: 'direct' } }:
       run: () => change(pg => ({ ...pg, header: { ...pg.header, inList: !inList } }), () => api.post('/launcher/mylist', { id: h.id, type: h.type, on: !inList }),
         inList ? `${h.name} removed from My List` : `${h.name} added to My List`, false),
     })
+    // (Last, so nothing above it moves; only where this server has a relay to start parties on, or hosting now.)
+    if (canHost && !c.upcoming) choices.push({ icon: 'nav_party', label: switching(c) ? 'Switch the party to this' : 'Watch together', run: () => watchTogether(c, false) })
     return { title: series ? c.name : h.name, subtitle: series ? c.episode : h.facts, choices }
+  }
+
+  // ---------- Watch together (TA:381-432) ----------
+
+  /** The party's id for a card: the episode's, or the film's. */
+  const partyId = (c: Card) => (latestPage.current?.header.type === 'series' ? c.id : latestPage.current?.header.id ?? c.id)
+  /** The party this TV is in is playing this very title. */
+  const playingNow = (c: Card) => partyNow.inParty && partyNow.open !== null && partyNow.open === partyId(c)
+  /** Hosting a started party on another title: picking this one moves everyone. */
+  const switching = (c: Card) => partyNow.inParty && partyNow.host && partyNow.open !== null && partyNow.open !== partyId(c)
+  /** The pill's words for the card its row is on, or none (no parties here, not out yet, playing it now). */
+  const togetherLabel = (row: RowOf<Card>, c: Card | undefined) => {
+    const h = page?.header
+    if (!h || !c || !canHost || row.kind !== 'episodes' || c.upcoming) return null
+    const parts = c.id.split(':')
+    if (h.type === 'series' && parts.length !== 3) return null
+    if (playingNow(c)) return null
+    if (switching(c)) return h.type === 'series' ? `Switch the party to E${parts[2]}` : 'Switch the party to this'
+    return h.type !== 'series' ? 'Watch together' : `Watch E${parts[2]} together`
+  }
+  const armed = useRef<{ until: number; id: string } | null>(null)
+  /** A watch party for this film, or for this episode of the show. */
+  const watchTogether = (c: Card, ask = true) => {
+    const p = latestPage.current
+    if (!p) return
+    const h = p.header
+    const series = h.type === 'series'
+    // (Already playing in the party: back to its room, nothing restarted.)
+    if (playingNow(c)) return openParty(nav, true)
+    // (Moving a playing party: OK twice on the same card, as ending it is.)
+    if (ask && switching(c)) {
+      const t = performance.now()
+      if (!armed.current || t > armed.current.until || armed.current.id !== c.id) {
+        armed.current = { until: t + 4000, id: c.id }
+        return notify('Press OK again to switch everyone to this')
+      }
+      armed.current = null
+    }
+    const parts = c.id.split(':')
+    const episodeId = series && parts.length === 3 ? c.id : null
+    void together.go({ kind: 'vod', id: episodeId ?? h.id, type: h.type, name: h.name,
+      episode: series && episodeId ? `S${parts[1]} E${parts[2]}  ·  ${c.name}` : null,
+      art: h.backdrop ?? null, poster: h.poster ?? null, facts: h.facts })
   }
 
   /** The rating menu: for the whole title; no reload. */
@@ -346,10 +398,21 @@ export default function Title({ kind, id, name, source = { origin: 'direct' } }:
       if (!similar?.length) loadSimilar()
       return true
     }
+    // The Watch together pill: Down back to its card, Left/Right nothing beside it, Up to the row above.
+    const at = document.activeElement as HTMLElement | null
+    if (at?.dataset.beside !== undefined) {
+      const ri = Number(at.dataset.beside), rw = rowsRef.current[ri]
+      const cardAt = (n: number) => Math.min(focusRef.current.at[rowsRef.current[n]?.id ?? ''] ?? 0, Math.max(0, (rowsRef.current[n]?.items.length ?? 1) - 1))
+      if (key === 'down' && rw) { r.focusCard(ri, cardAt(ri)); return true }
+      if (key === 'left' || key === 'right') return true
+      if (key === 'up') { if (rowsRef.current[ri - 1]) r.focusCard(ri - 1, cardAt(ri - 1)); return true }
+      return
+    }
     return r.onKey(key, e)
   })
 
   const pickRail = (entry: Entry) => {
+    if (entry === 'party') { setRail(false); return openParty(nav) }
     setRail(false)
     const page = homePage(entry)
     if (page) return nav.popToRoot(page)
@@ -385,11 +448,25 @@ export default function Title({ kind, id, name, source = { origin: 'direct' } }:
         </div>
         {page && (
           <CardRows rows={rows} focus={r.focus} onFocusCard={r.onFocusCard} onPick={(rr, i) => { if (!menuFor(rr, i)) open(rr, i) }}
+            beside={(rw, i) => {
+              // (Rows that can have the pill keep its room always, so nothing moves when it shows.)
+              if (rw.kind !== 'episodes' || !canHost) return null
+              const c = rw.items[Math.min(r.focus.at[rw.id] ?? 0, rw.items.length - 1)]
+              const label = togetherLabel(rw, c)
+              const shows = !!label && r.focus.row === i && focused && !rail
+              return (
+                <button className="together" data-beside={i} data-f={shows ? '' : undefined} data-hidden={shows ? undefined : ''} tabIndex={shows ? 0 : -1}
+                  onClick={() => { if (shows && c) watchTogether(c) }}>
+                  <Icon name="nav_party" size={14} />{label ?? 'Watch together'}
+                </button>
+              )
+            }}
             card={(rw, c, _i, loadImg) => <PageCard row={rw} card={c} header={page.header} load={loadImg} />} />
         )}
       </div>
       {status && <p className={`home-status${status === 'Loading…' ? ' waiting' : ''}`} role="status">{status}</p>}
       <Rail open={rail} page="home" onClose={() => setRail(false)} onPick={pickRail} />
+      {together.sheet}
       {menu && <Sheet title={menu.title} subtitle={menu.subtitle} choices={menu.choices} onClose={() => setMenu(m => (m === menu ? null : m))} />}
     </div>
   )

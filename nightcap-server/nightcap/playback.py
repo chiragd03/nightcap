@@ -3,6 +3,7 @@
 import logging
 import re
 import threading
+import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 import time
@@ -13,7 +14,7 @@ from urllib.error import HTTPError, URLError
 
 from guessit import guessit
 
-from . import accounts, aiostreams, linkstate, own_aiostreams, playlinks, sources, store
+from . import accounts, linkstate, playlinks, sources, store
 from . import cache
 from .cache import cached
 from .config import LOOKUP_BUDGET_S as LOOKUP_BUDGET, S
@@ -21,7 +22,7 @@ from .context import for_me, me
 from .episodes import early, is_out, next_card, out_at, ready_key, sources_known
 from .http import Blocked, cinemeta, get_json, is_plugin
 from .languages import AUDIO_LANGUAGES
-from .titles import film_releases, original_language
+from .titles import film_releases, original_language, title_extras
 from .watching import library_state
 
 log = logging.getLogger(__name__)
@@ -36,17 +37,11 @@ log = logging.getLogger(__name__)
 
 T = S.advanced.timeouts
 SOURCES_FOR_DAYS = S.advanced.cache.new_episode_check_days
-# A title's sources (and a play's unused extras, for "Look for more sources") are kept this long.
+# An add-on's answer for a title with sources known to be it is kept this long (and "Look for more
+# sources" remembered as long).
 PLAY_TTL = S.advanced.cache.sources_minutes * 60
 _checking = set()
 _checking_lock = threading.Lock()
-
-
-def play_key(vid):
-    """The cache key for one title's sources: they come from (and carry) the account's own add-ons."""
-    return f"play:{accounts.account_id()}:{vid}"
-
-
 
 
 _due = ContextVar("sources_due", default=None)
@@ -76,12 +71,8 @@ def look_for_sources(vid):
         _checking.add(vid)
     try:
         started = time.time()
-        streams, _, answered = cached(play_key(vid), lambda: play_sources("series", vid), ttl=PLAY_TTL)
-        thin = len(streams) <= THIN_ANSWER and all(s.get("direct") for s in streams)
-        if not streams or not answered or thin:
-            cache.drop(play_key(vid))
-        names = title_names("series", vid)
-        ready = ("verified" if any(is_verified(s, vid, names) for s in streams) else "some") if streams else False
+        streams, _, _, _ = play_sources("series", vid, mode="look", background=True)
+        ready = ("verified" if any(s["_verified"] for s in streams) else "some") if streams else False
         cache.put(ready_key(vid), ready, started)
         log.info("Sources for new episode %s: %d (%s)", vid, len(streams), ready or "none")
         return bool(ready)
@@ -110,80 +101,38 @@ def waiting_for_sources(v):
 
 
 def account_addons():
-    """The account's stream and subtitle add-ons: addresses from its secrets, manifests fetched.
-    Extra stream add-ons (ones AIOStreams' server is blocked from) are asked for streams only. One whose
-    manifest asks to be a last resort (a plugin: "lastResort") is only marked as that, and not fetched again.
-    The list is kept an hour, or only a few minutes while an add-on is missing, so it comes back;
-    never while Nightcap's own AIOStreams is missing from it (it's next to the server, and back in
-    seconds after a cold start)."""
+    """The account's stream and subtitle add-ons: addresses from its secrets, manifests fetched, each
+    {"transportUrl", "manifest", "kind": "stream" | "subtitle"}. Every stream add-on is the same as the
+    next: none comes first. One whose manifest asks to be a last resort (a plugin: "lastResort") is only
+    marked as that, and not fetched again. The list is kept an hour, or only a few minutes while an add-on
+    is missing, so it comes back."""
     account = accounts.account_id()
     key = f"addons:{account}"
     hit = cache.get(key)
-    if hit and time.time() - hit[0] < (3600 if hit[1]["complete"] else 180):
+    if hit and time.time() - hit[0] < (ADDONS_KEPT_S if hit[1]["complete"] else ADDONS_MISSING_KEPT_S):
         return hit[1]["addons"]
     s = store.secrets(account)
-    # No AIOStreams at all, on a server with its own: the household's setup there is made first.
-    if not s["aiostreams_url"] and sources.ensure(account):
-        s = store.secrets(account)
-    # Made from an older template (or without an add-on that was too slow): brought up to the current
-    # one, off the play's way (the add-on list is loaded again once it is).
-    else:
-        sources.update_template(account, s)
-    ours = sources.managed(s)
-    wanted = [(u, False) for u in [s["aiostreams_url"], *s["subtitle_urls"]] if u] \
-        + [(u, True) for u in s["stream_urls"] if not u.endswith(sources.LAST_RESORT)]
+    streams = [u for u in s["stream_urls"] if not u.endswith(sources.LAST_RESORT)]
+    wanted = [(u, "subtitle") for u in s["subtitle_urls"]] + [(u, "stream") for u in streams]
 
     def load(item):
-        url, direct = item
+        url, kind = item
         try:
-            return {"transportUrl": url, "manifest": get_json(url, retries=0, timeout=T.addon_manifest_seconds) or {}, "direct": direct}
+            return {"transportUrl": url, "manifest": get_json(url, retries=0, timeout=T.addon_manifest_seconds) or {},
+                    "kind": kind}
         except Exception as e:
             log.warning("Add-on manifest unavailable from %s: %s", url.split("/")[2], e)
             return None
-    def load_ours(url):
-        """The household's setup in Nightcap's AIOStreams, waited for while AIOStreams is starting (no
-        answer), and made again at once if AIOStreams answers that it doesn't know it (it lost it, say,
-        after its database was reset)."""
-        deadline = time.time() + aiostreams.WAIT_S
-        while True:
-            try:
-                return {"transportUrl": url, "manifest": get_json(url, retries=0, timeout=T.addon_manifest_seconds) or {}, "direct": False}
-            except HTTPError as e:
-                log.warning("Nightcap's AIOStreams doesn't know the setup (%s): making it again", e.code)
-                if sources.repair(account):
-                    fresh = store.secrets(account)["aiostreams_url"]
-                    return load((fresh, False)) if fresh else None
-                return None
-            except Exception as e:
-                if time.time() + 1 >= deadline:
-                    log.warning("Nightcap's AIOStreams didn't answer within %ss: %s", aiostreams.WAIT_S, e)
-                    return None
-                time.sleep(1)
-    jobs = [_addon_pool.submit(load_ours if ours and i == 0 else load, item[0] if ours and i == 0 else item)
-            for i, item in enumerate(wanted)]
-    found = [j.result() for j in jobs]
+    found = [j.result() for j in [_manifest_pool.submit(load, item) for item in wanted]]
     addons = [a for a in found if a]
     for a in addons:
-        if a["direct"] and (a["manifest"].get("nightcap") or {}).get("lastResort"):
+        if a["kind"] == "stream" and (a["manifest"].get("nightcap") or {}).get("lastResort"):
             a["lastResort"] = True
             sources.remember_last_resort(account, a["transportUrl"])
-    addons += [{"transportUrl": u.removesuffix(sources.LAST_RESORT), "manifest": {}, "direct": True, "lastResort": True}
+    addons += [{"transportUrl": u.removesuffix(sources.LAST_RESORT), "manifest": {}, "kind": "stream", "lastResort": True}
                for u in s["stream_urls"] if u.endswith(sources.LAST_RESORT)]
-    # Not kept while our AIOStreams is missing from it: it didn't answer, or the household's first
-    # setup there couldn't be made yet (a cold start). The next play tries again.
-    if not (ours and found and found[0] is None) and not (aiostreams.available() and not s["aiostreams_url"]):
-        cache.put(key, {"addons": addons, "complete": len(addons) == len(found)})
+    cache.put(key, {"addons": addons, "complete": len(addons) == len(found)})
     return addons
-
-
-def ask_again(hit, vid, names):
-    """Whether a kept list of a title's sources ([at, (streams, …)]) is asked for again although its
-    PLAY_TTL hasn't passed: after EXTRAS_ONLY_TTL when it has only the extra add-ons' sources, or none
-    known to be this title ([names]: title_names; see play_info)."""
-    if not hit or time.time() - hit[0] <= EXTRAS_ONLY_TTL:
-        return False
-    streams = hit[1][0]
-    return not any(not s.get("direct") for s in streams) or not any(is_verified(s, vid, names) for s in streams)
 
 
 def addon_serves(manifest, resource, ctype, vid):
@@ -197,176 +146,289 @@ def addon_serves(manifest, resource, ctype, vid):
     return False
 
 
-EXTRAS_ONLY_TTL = S.advanced.cache.extras_only_minutes * 60
-# An extra add-on answering with this many playable sources (but some) is asked once more.
-THIN_ANSWER = 1
+# The household's add-on list (manifests read) is kept this long, or this long while one is missing.
+ADDONS_KEPT_S = S.advanced.cache.addons_minutes * 60
+ADDONS_MISSING_KEPT_S = S.advanced.cache.addons_missing_minutes * 60
+# An add-on's answer with no verified stream (or this few to play: one that may not play) is asked for
+# again after this; one with verified streams is kept PLAY_TTL. Counted from when it came.
+UNSURE_TTL = S.advanced.cache.extras_only_minutes * 60
+THIN_ANSWER = S.advanced.cache.thin_answer_streams
+# An add-on's answer with nothing in it is kept only this long (a new episode's files may be in a moment later).
+EMPTY_TTL = S.advanced.cache.empty_answer_seconds
 THIN_RETRY_AFTER_S = T.thin_retry_seconds
-# A plugin's search, with its service waking up (about 33 s and 9 s), has to fit in a play's budget after
-# the extra add-ons have had their turn. It isn't asked with less than PLUGIN_MIN_S left. Its answers are
-# kept like the add-ons': its links may not last much longer.
+# One ask of an add-on: at most this long (it answers in the background, see play_sources).
+ADDON_ASK_S = T.addon_ask_seconds
+# An add-on that failed isn't asked again for this long by Home's background look (a play asks again).
+FAILED_S = T.addon_failed_seconds
+# Subtitles are waited for at most this long after the streams are in (any later come with the next ask).
+SUBTITLES_WAIT_S = T.subtitles_wait_seconds
+# A file in the wanted language that could play, but not in the wanted quality: the others get this much
+# longer to bring one in the quality too (the wanted language itself is waited for to PLAY_FALLBACK_S).
+QUALITY_WAIT_S = T.quality_wait_seconds
+# A play: answered as soon as a stream matches; with none by this, with the best found.
+PLAY_FALLBACK_S = S.playback.play_fallback_seconds
+POLL_WAIT_S = S.playback.poll_wait_seconds
+# With nothing known to be the title by then, the plugins are asked alongside the add-ons.
+PLUGINS_AFTER_S = T.plugins_after_seconds
+# A plugin's search, with its service waking up (about 33 s and 9 s). It isn't asked with less than
+# PLUGIN_MIN_S left. Its answers are kept like the add-ons': its links may not last much longer.
 PLUGIN_S = T.plugin_seconds
 PLUGIN_MIN_S = T.plugin_min_seconds
 # The wait before asking a plugin once more (it was waking, or answered 429/503).
 PLUGIN_RETRY_S = T.plugin_retry_seconds
-EXTRAS_WAIT_S = max(0, LOOKUP_BUDGET - PLUGIN_S)
 PLUGIN_TTL = S.advanced.cache.plugin_minutes * 60
 YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
 
 def playable(streams):
     """How many of an add-on's streams have something to play (some are just notes or links)."""
-    return sum(1 for s in streams if s.get("url"))
+    return sum(1 for s in streams if isinstance(s, dict) and s.get("url"))
 
 
-_addon_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.addon_requests)  # the requests to add-ons
+# The asks to add-ons: a play's, and Home's refresh's (their own, so a refresh never holds a play up).
+_play_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.addon_requests)
+_background_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.addon_requests)
+_manifest_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.addon_manifests)
 _lookup_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.source_lookups)  # lookups that wait on them (never the same pool)
+# Where a play asks its plugins alongside its add-ons (plugin_streams uses _lookup_pool itself).
+_more_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.more_sources)
+
+# Each add-on's answer for a title, by "addon:{account}:{its id}:{video}" (streams) or
+# "addonsubs:{account}:{its id}:{video}" (subtitles): {"items", "sure", "at"}, in memory only (its links
+# carry the add-on's keys). Kept PLAY_TTL when sure (a verified stream, or subtitles), else UNSURE_TTL,
+# from when it came ("at"). An ask runs once at a time for a key, whoever asked: a play that needs it while
+# it runs waits for the same one, and its answer is kept when it comes, even after the play has answered
+# (a player asking again gets it: see wait_for_more).
+_asks = {}
+_failed = {}
+_asks_lock = threading.Lock()
+# Notified whenever an add-on's answer comes (or fails): a player's held ask looks again.
+_arrived = threading.Condition()
 
 
-def addon_results(resource, ctype, vid, enough=None, only_extras=False):
-    """Every result for [resource] ("stream" or "subtitles") from the installed add-ons, and
-    whether the main ones (AIOStreams, subtitles) answered. AIOStreams is the source: the extra
-    add-ons are asked at the same time, but only used when its answer isn't [enough] (nothing, without
-    that), and then only until theirs is. With something to fall back on, or a plugin still to ask,
-    they're waited for only until EXTRAS_WAIT_S. Plugins aren't asked here (plugin_streams).
-    The extra add-ons' answers left unused are kept a while (unused_extras): a viewer may ask for
-    them. [only_extras]: the extra add-ons alone, each waited for to the end of the budget."""
+def answer_key(kind, account, url, vid):
+    return f"{'addon' if kind == 'stream' else 'addonsubs'}:{account}:{sources.addon_id(url)}:{vid}"
+
+
+def _kept_answer(key):
+    hit = cache.get(key)
+    if hit is None:
+        return None
+    got = hit[1]
+    ttl = PLAY_TTL if got.get("sure") else UNSURE_TTL if got.get("items") else EMPTY_TTL
+    return got if time.time() - got.get("at", hit[0]) < ttl else None
+
+
+def _ask(job):
+    """One add-on's answer for one title: its items (streams parsed, with "addonIndex"), or None when it
+    failed. Runs in a pool, with no profile: everything it needs is in [job]."""
+    name, url, resource, vid, names, account, profile, index, home = (job[k] for k in (
+        "name", "url", "resource", "vid", "names", "account", "profile", "index", "home"))
     key = "streams" if resource == "stream" else "subtitles"
-    start = time.time()  # the budget includes loading the add-on list, after a restart
-    account, profile = accounts.account_id(), me()
-
-    def failed(name, error):
+    started = time.time()
+    tries = 0
+    while True:
+        tries += 1
+        left = ADDON_ASK_S - (time.time() - started)
         try:
-            store.record_failure(account, profile, vid, name,
-                                 "lookup_timed_out" if "timed out" in str(error) else "lookup_failed", str(error))
+            found = (get_json(url, retries=0, timeout=left) or {}).get(key) or []
+            break
+        except Exception as e:
+            log.warning("%s %s from %s failed (try %d): %s", resource, vid, name, tries, e)
+            # (Tried again only after a quick failure, a dropped connection: a slow answer won't be faster.)
+            if tries > 1 or "timed out" in str(e) or ADDON_ASK_S - (time.time() - started) < 5:
+                try:
+                    store.record_failure(account, profile, vid, name,
+                                         "lookup_timed_out" if "timed out" in str(e) else "lookup_failed", str(e))
+                except Exception:
+                    log.exception("Couldn't record the failure of %s", name)
+                return None
+    if not isinstance(found, list):
+        return None
+    if resource != "stream":
+        return {"items": [(name, x) for x in found if isinstance(x, dict)], "sure": True}
+    streams = _streams(found, name, vid, names, index, home)
+    # An add-on sometimes answers before its own sources are in (one with just its one stream of a
+    # dozen, not known to be this title): asked once more a moment later, the fuller answer kept. Not one
+    # with AIOStreams' details, or a stream known to be it: that answer is likely all.
+    if 1 <= len(streams) <= THIN_ANSWER and not any(s["_verified"] or s.get("checked") for s in streams) \
+            and ADDON_ASK_S - (time.time() - started) > THIN_RETRY_AFTER_S + 5:
+        time.sleep(THIN_RETRY_AFTER_S)
+        try:
+            again = (get_json(url, retries=0, timeout=ADDON_ASK_S - (time.time() - started)) or {}).get(key) or []
+            more = _streams(again, name, vid, names, index, home) if isinstance(again, list) else []
+            if len(more) > len(streams):
+                streams = more
+        except Exception as e:
+            log.warning("Stream %s from %s, asked again, failed: %s", vid, name, e)
+    return {"items": streams, "sure": any(s["_verified"] for s in streams)
+            and (len(streams) > THIN_ANSWER or any(s.get("checked") for s in streams))}
+
+
+def _streams(found, name, vid, names, index, home):
+    """An add-on's answer's streams, parsed (any it can't read left out)."""
+    streams = []
+    for i, x in enumerate(found):
+        try:
+            if not isinstance(x, dict) or not re.match(r"https?://", str(x.get("url") or ""), re.I):
+                continue
+            s = parse_stream(name, x, i)
+            # (Its link can carry the add-on's keys when it's on the add-on's own host, or goes through a
+            # service: the server follows it. A file somewhere else is opened by the device itself.)
+            if not s["direct"] and not s["service"] and not s.get("checked") and playlinks.host_of(s["url"]) != home:
+                s["direct"] = True
+            s["addonIndex"] = index
+            s["_verified"] = is_verified(s, vid, names)
+            streams.append(s)
         except Exception:
-            log.exception("Couldn't record the failure of %s", name)
-    jobs = []
-    addons = account_addons()
-    own_url = own_aiostreams.url()
-    for a in addons:
-        if a.get("lastResort"):
-            continue
+            log.exception("Couldn't read a stream from %s", name)
+    return streams
+
+
+def _done(key, started, future):
+    try:
+        if future.cancelled():
+            # (A background ask a play replaced before it started: nothing to keep, nothing failed.)
+            return
+        try:
+            got = future.result()
+        except Exception:
+            log.exception("Couldn't keep an add-on's answer")
+            got = None
+        if got is None:
+            _failed[key] = time.time()
+            if len(_failed) > 5000:
+                for k in [k for k, at in _failed.items() if time.time() - at > FAILED_S]:
+                    _failed.pop(k, None)
+        else:
+            _failed.pop(key, None)
+            # (Nothing or a thin unsure answer too, for a while: a player asking again doesn't ask it again.)
+            cache.put(key, {**got, "at": time.time()}, started)
+    finally:
+        with _asks_lock:
+            if _asks.get(key) is future:
+                del _asks[key]
+        with _arrived:
+            _arrived.notify_all()
+
+
+def start_asks(resource, ctype, vid, names, background=False, kinds=("stream",), new=True):
+    """Each add-on of [kinds] that serves [resource] for [vid]: [(its index, its kept answer or None,
+    the future of its ask or None, its answer's key)], and how many were left out for having failed a
+    moment ago (only Home's background look leaves them out). The asks start now, or are joined (see
+    _asks): a play doesn't join a background ask that hasn't started yet (it would wait behind Home's
+    refresh), it asks itself. [new] False: none started, only kept answers and asks running (a player
+    asking again)."""
+    account, profile = accounts.account_id(), me()
+    out, skipped, started, dropped = [], 0, [], []
+    for i, a in enumerate(a for a in account_addons() if a.get("kind") in kinds and not a.get("lastResort")):
         base = (a.get("transportUrl") or "").removesuffix("/manifest.json")
-        # Add-ons running on the phone or PC (Local Files) can't be reached from here; Nightcap's own
-        # AIOStreams and the owner's plugins, next to the server, can.
-        own = bool(own_url) and base.startswith(own_url + "/") or is_plugin(base)
-        if (re.match(r"^https?://(127\.|localhost)", base) and not own) or not base.startswith("http"):
+        # Add-ons running on the phone or PC (Local Files) can't be reached from here; the owner's
+        # plugins, next to the server, can.
+        if (re.match(r"^https?://(127\.|localhost)", base) and not is_plugin(base)) or not base.startswith("http"):
             continue
-        if a.get("direct") and resource != "stream":
+        if not addon_serves(a.get("manifest") or {}, resource, ctype, vid):
             continue
-        if only_extras and not a.get("direct"):
-            continue
-        if addon_serves(a.get("manifest") or {}, resource, ctype, vid):
-            jobs.append((a["manifest"].get("name") or "?", f"{base}/{resource}/{ctype}/{vid}.json", a.get("direct")))
+        key = answer_key(resource, account, a["transportUrl"], vid)
+        with _asks_lock:
+            kept = _kept_answer(key)
+            if kept is not None:
+                out.append((i, kept, None, key))
+                continue
+            future = _asks.get(key)
+            if not new:
+                if future is not None:
+                    out.append((i, None, future, key))
+                continue
+            if background and time.time() - _failed.get(key, 0) < FAILED_S:
+                skipped += 1
+                continue
+            if future is not None and not background and getattr(future, "background", False) \
+                    and not future.running() and not future.done():
+                # (Cancelled once the lock is let go: cancelling runs its callback, which takes the lock.)
+                dropped.append(future)
+                future = None
+            if future is None:
+                job = {"name": a["manifest"].get("name") or "?", "url": f"{base}/{resource}/{ctype}/{vid}.json",
+                       "resource": resource, "vid": vid, "names": names, "account": account, "profile": profile,
+                       "index": i, "home": playlinks.host_of(base)}
+                future = (_background_pool if background else _play_pool).submit(_ask, job)
+                future.background = background
+                _asks[key] = future
+                started.append((key, future, time.time()))
+        out.append((i, None, future, key))
+    # (Outside the lock: a future already done runs its callback at once, and that takes the lock.)
+    for future in dropped:
+        future.cancel()
+    for key, future, at in started:
+        future.add_done_callback(lambda f, key=key, at=at: _done(key, at, f))
+    return out, skipped
 
-    def fetch(job):
-        """[(name, result)], or None if the add-on didn't answer."""
-        name, url, direct = job
-        # Every add-on gets the whole wait (an extra one is only waited for when AIOStreams has
-        # nothing, and then it's all there is). A main add-on is tried again only after a quick
-        # failure (a dropped connection), when there's still time; a slow answer won't be faster
-        # a second time. An extra add-on gets one try.
-        tries = 0
-        while True:
-            tries += 1
-            left = LOOKUP_BUDGET - (time.time() - start)
-            try:
-                found = (get_json(url, retries=0, timeout=left) or {}).get(key) or []
-                break
-            except Exception as e:
-                log.warning("%s %s from %s failed (try %d): %s", resource, vid, name, tries, e)
-                timed_out = "timed out" in str(e)
-                if direct or tries > 1 or timed_out or LOOKUP_BUDGET - (time.time() - start) < 5:
-                    failed(name, e)
-                    return None
-        # An extra add-on sometimes answers before its own sources are in (one with just its
-        # one stream of a dozen): ask once more a moment later, and keep the fuller answer. None
-        # at all usually means it doesn't have the title, so that isn't asked again.
-        if direct and resource == "stream" and 1 <= playable(found) <= THIN_ANSWER \
-                and LOOKUP_BUDGET - (time.time() - start) > THIN_RETRY_AFTER_S + 5:
-            time.sleep(THIN_RETRY_AFTER_S)
-            try:
-                again = (get_json(url, retries=0, timeout=LOOKUP_BUDGET - (time.time() - start)) or {}).get(key) or []
-                log.info("Stream %s from %s: %d, asked again: %d", vid, name, playable(found), playable(again))
-                if playable(again) > playable(found):
-                    found = again
-            except Exception as e:
-                log.warning("Stream %s from %s, asked again, failed: %s", vid, name, e)
-        # A direct add-on's files play straight away, like cached ones.
-        if direct:
-            for x in found:
-                x.setdefault("behaviorHints", {})["cached"] = True
-                x["direct"] = True
-        return [(name, x) for x in found]
 
-    main = [(_addon_pool.submit(fetch, j)) for j in jobs if not j[2]]
-    extra = [(_addon_pool.submit(fetch, j)) for j in jobs if j[2]]
-    if only_extras:
-        done, _ = wait(extra, timeout=max(0, LOOKUP_BUDGET - (time.time() - start)))
-        return [x for f in done if f.result() for x in f.result()], True
-    answers = [f.result() for f in main]
-    found = [x for a in answers if a for x in a]
-    answered = all(a is not None for a in answers)
-    if not extra or (enough(found) if enough else found):
-        if resource == "stream":
-            keep_unused_extras(account, vid, extra)
-        return found, answered
-    until = start + (EXTRAS_WAIT_S if found or any(a.get("lastResort") for a in addons) else LOOKUP_BUDGET)
-    pending, more, used = set(extra), [], set()
+def asking(account, vid):
+    """How many add-ons (streams or subtitles) are still answering for [vid] (the household's)."""
+    heads, tail = (f"addon:{account}:", f"addonsubs:{account}:"), f":{vid}"
+    with _asks_lock:
+        return sum(1 for k in _asks if k.startswith(heads) and k.endswith(tail))
+
+
+def wait_for_more(vid, pending, seconds):
+    """A player asking again, with [pending] add-ons still answering when it was last answered: held until
+    one more has answered (or none is left), at most [seconds]."""
+    account = accounts.account_id()
+    until = time.time() + seconds
+    with _arrived:
+        while asking(account, vid) >= pending > 0 and time.time() < until:
+            _arrived.wait(max(0.0, until - time.time()))
+
+
+def gather(asks, until, enough=None, soon=None, also=None):
+    """The items of [asks] (start_asks) in the add-ons' order, and how many asks were still running when
+    it stopped: waited for until every ask has answered, [enough](items so far) says so, or [until] (a time).
+    [soon]: [a test of the items so far, seconds, when it was first true (None until then: set here)]: once
+    it's true, no more than that much longer. [also]: a future that ends the wait too when it's done (the
+    plugins' ask)."""
+    answers = {i: kept for i, kept, _, _ in asks if kept is not None}
+    pending = {future: (i, key) for i, _, future, key in asks if future is not None}
+
+    def items():
+        return [x for i in sorted(answers) for x in answers[i]["items"]]
     while pending:
-        done, pending = wait(pending, timeout=max(0, until - time.time()), return_when=FIRST_COMPLETED)
+        # (A background ask a play took over before it started: the play's own is waited for instead.
+        # Looked at each time round: a cancelled future isn't "done" for wait() until a worker reaches it.)
+        for f in [f for f in pending if f.cancelled()]:
+            i, key = pending.pop(f)
+            with _asks_lock:
+                instead = _asks.get(key)
+            kept = _kept_answer(key)
+            if kept is not None:
+                answers[i] = kept
+            elif instead is not None and instead is not f:
+                pending[instead] = (i, key)
+        if not pending or (enough and enough(items())) or (also is not None and also.done()):
+            break
+        if soon and soon[2] is None and soon[0](items()):
+            soon[2] = time.time()
+        if soon and soon[2] is not None:
+            until = min(until, soon[2] + soon[1])
+        done, _ = wait(list(pending) + ([also] if also is not None else []), timeout=max(0, until - time.time()),
+                       return_when=FIRST_COMPLETED)
         if not done:
             break
-        used |= done
-        more += [x for f in done if f.result() for x in f.result()]
-        if enough and enough(more):
-            break
-    if resource == "stream":
-        keep_unused_extras(account, vid, [f for f in extra if f not in used])
-    return found + more, answered
-
-
-# The extra add-ons' answers a play didn't use (AIOStreams had enough), by (account, video): their
-# lookups, kept PLAY_TTL like the play's own list, so "Look for more sources" doesn't ask them again.
-# In memory only: they hold the add-ons' links.
-_unused_extras = {}
-# Where a play that asked for every source asks its plugins (plugin_streams uses _lookup_pool itself).
-_more_pool = ThreadPoolExecutor(max_workers=S.advanced.pools.more_sources)
-_unused_lock = threading.Lock()
-
-
-def keep_unused_extras(account, vid, futures):
-    with _unused_lock:
-        now = time.time()
-        for k in [k for k, (at, _) in _unused_extras.items() if now - at > PLAY_TTL]:
-            del _unused_extras[k]
-        _unused_extras[(account, vid)] = (now, futures)
-
-
-def unused_extras(account, vid):
-    """The lookups a play left unused, while they're kept: None if there are none here (another
-    copy of the server made the play, or it was too long ago)."""
-    with _unused_lock:
-        hit = _unused_extras.get((account, vid))
-    return hit[1] if hit and time.time() - hit[0] < PLAY_TTL else None
-
-
-def extras_left_unused(account, vid):
-    """Whether the play's extra add-ons may have something it didn't use: one still answering, or
-    one that answered with sources."""
-    return any(not f.done() or f.result() for f in unused_extras(account, vid) or [])
-
-
-def extra_streams(ctype, vid, started):
-    """The extra add-ons' sources for a viewer who asked for more: the play's own lookups if they're
-    kept (waited for, within the budget), else the add-ons are asked now."""
-    account = accounts.account_id()
-    futures = unused_extras(account, vid)
-    if futures is None:
-        found, _ = addon_results("stream", ctype, vid, only_extras=True)
-        return found
-    done, _ = wait(futures, timeout=max(0, LOOKUP_BUDGET - (time.time() - started)))
-    return [x for f in done if f.result() for x in f.result()]
+        for f in done:
+            if f is also:
+                continue
+            # (Taken over by a play: the next turn waits for the play's own, above.)
+            if f.cancelled():
+                continue
+            i, key = pending.pop(f)
+            try:
+                got = f.result()
+            except Exception:
+                got = None
+            if got is not None:
+                answers[i] = got
+    return items(), len(pending)
 
 
 def first_match(text, table, default=None):
@@ -418,9 +480,38 @@ def detail_languages(details):
     return codes
 
 
+def exact_size(size):
+    """Whether [size] reads as a file's real byte count: a whole number, and not one a label's figure
+    makes ("4.2 GB" = 4,200,000,000; "4.2 GiB" = 4,509,715,660), which two copies of different files
+    can share."""
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or size <= 0 or size != int(size):
+        return False
+    for unit in (1e9, 2 ** 30, 1e6, 2 ** 20):
+        for places in (0, 1, 2):
+            if abs(size / unit * 10 ** places - round(size / unit * 10 ** places)) * unit / 10 ** places < 1:
+                return False
+    return True
+
+
+# How add-ons without AIOStreams' details say in a stream's name that a service has the file ready or not:
+# "[XX+]", "[XX⚡]" or "XX ⚡" ready; "[XX download]", "[XX⬇️]", "[XX⏳]" or "XX ⏳" not yet; XX (two or three
+# letters in brackets, two or three capitals without) is the service, kept as its id so its limits are counted.
+READY_MARK = re.compile(r"\[([A-Za-z]{2,3})(?:\+|\s*⚡)\uFE0F?\]|\b([A-Z]{2,3})\s*⚡")
+NOT_READY_MARK = re.compile(r"\[([A-Za-z]{2,3})(?:\s+download|\s*⬇|\s*⏳)[^\]]*\]|\b([A-Z]{2,3})\s*[⏳⬇]")
+
+
+def ready_mark(name):
+    """(cached, service) as a stream's name marks it, or (None, None)."""
+    for rx, ready in ((NOT_READY_MARK, False), (READY_MARK, True)):
+        m = rx.search(name or "")
+        if m:
+            return ready, (m.group(1) or m.group(2)).lower()
+    return None, None
+
+
 def parse_stream(addon, s, order):
     """A stream reduced to what the player and its source list need. AIOStreams' stream details
-    (streamData, from Nightcap's own AIOStreams or any asked for them) give its languages, debrid
+    (streamData, from an AIOStreams of the household's own) give its languages,
     service, whether it's cached, its size and bitrate; without them they're read from its labels."""
     hints = s.get("behaviorHints") or {}
     data = s.get("streamData") if isinstance(s.get("streamData"), dict) else {}
@@ -438,6 +529,9 @@ def parse_stream(addon, s, order):
     elif re.search(r"\bhdr(10)?\b", clean, re.I):
         hdr.append("HDR")
     size = hints.get("videoSize") or 0
+    # The file's own byte count (an add-on's videoSize): watch parties match files by it. A size read
+    # off a label ("4.2 GB"), or a round one that was (AIOStreams passes those on as videoSize too), isn't.
+    exact = exact_size(size)
     if not size and (m := re.search(r"([\d.]+)\s*(GB|MB)", text)):
         size = float(m.group(1)) * (1e9 if m.group(2) == "GB" else 1e6)
     mbps = re.search(r"([\d.]+)\s*Mbps", text)
@@ -448,6 +542,9 @@ def parse_stream(addon, s, order):
     direct = bool(s.get("direct"))
     languages = stream_languages(filename)
     via = None
+    if not data and cached is None:
+        cached, marked = ready_mark(s.get("name"))
+        service = service or marked
     if data:
         on = data.get("service") or {}
         # A plain web link (an add-on that serves files itself, not through a debrid service) plays
@@ -456,6 +553,7 @@ def parse_stream(addon, s, order):
         service = on.get("id") or (None if plain else service)
         cached = bool(on.get("cached")) if on else (plain or cached)
         direct = direct or plain
+        exact = exact and (not data.get("size") or data.get("size") == size)
         size = data.get("size") or size
         # The add-on behind it in AIOStreams.
         via = data["addon"].get("name") if isinstance(data.get("addon"), dict) else data.get("addon")
@@ -471,18 +569,18 @@ def parse_stream(addon, s, order):
         "resolution": first_match(filename, PIXEL_HEIGHTS) or first_match(clean, RESOLUTIONS, ""),
         "hdr": hdr,
         "video": first_match(clean, VIDEO_CODECS), "audio": first_match(clean, AUDIO_CODECS),
-        "source": first_match(clean, SOURCES), "size": int(size),
+        "source": first_match(clean, SOURCES), "size": int(size), "sizeExact": exact and float(size) == float(int(size)),
         "mbps": round(details["bitrate"] / 1e6, 1) if details.get("bitrate") else float(mbps.group(1)) if mbps else None,
         "group": group.group(1) if group else None,
-        "cached": cached, "service": service, "serviceName": own_aiostreams.services().get(service),
+        "cached": cached, "service": service,
         "via": via if via != addon else None,
         "threeD": bool(re.search(r"\b3d\b|\bhsbs\b|\bhou\b", clean, re.I)),
         "bingeGroup": hints.get("bingeGroup"), "direct": direct,
+        # (With AIOStreams' details: it went by the title's id and checked the file is this title.)
+        "checked": bool(data),
         # AIOStreams' stream type and the file's hash (when it gives one): part of the file's key.
         "kind": data.get("type") if data else None,
         "infoHash": (data.get("torrent") or {}).get("infoHash") if isinstance(data.get("torrent"), dict) else s.get("infoHash"),
-        # From an extra add-on, not through AIOStreams.
-        "extra": bool(s.get("direct")),
         "languages": languages,
         # Which season and episode AIOStreams read the file as (episode_marks).
         **({"fileEpisode": [details.get("seasons"), details.get("episodes")]}
@@ -530,8 +628,9 @@ def stream_score(s, prefs=None):
         score -= 100
     if s["cached"] is False:
         score -= 60
-    # Free direct add-ons have more dead links than a debrid service: at the same quality, the service goes first.
-    if s.get("direct"):
+    # Free hosts' files have more dead links than a service's: at the same quality, one through a service (or
+    # with AIOStreams' details) goes first.
+    if not s.get("service") and not s.get("checked"):
         score -= 3
     return score - s["order"] * 0.01
 
@@ -588,18 +687,109 @@ def parse_subtitles(found, filename):
     return out
 
 
-def play_sources(ctype, vid):
-    """Every stream (parsed) and subtitle for one movie or episode, and whether AIOStreams (and the
-    subtitle add-ons) answered; cached because add-ons are slow."""
-    subs_f = _lookup_pool.submit(for_me(addon_results), "subtitles", ctype, vid)
-    names = title_names(ctype, vid)
+def could_play(s, account):
+    """Whether a stream could do for the play by itself: known to be this title, not said to be not
+    downloaded yet, not a cam copy or 3D, and not on a service that's refusing or busy right now."""
+    if not s.get("_verified") or s.get("cached") is False or s["source"] == "CAM" or s["threeD"]:
+        return False
+    service = s.get("service")
+    return not (service and (linkstate.refused(account, service, s.get("kind")) or linkstate.busy_until(account, service, s.get("kind"))))
 
-    def any_verified(results):
-        return any(is_verified(parse_stream(addon, s, 0), vid, names) for addon, s in results if s.get("url"))
-    found, answered = addon_results("stream", ctype, vid, any_verified)
-    streams = [parse_stream(addon, s, i) for i, (addon, s) in enumerate(found) if s.get("url")]
-    subs, subs_answered = subs_f.result()
-    return streams, subs, answered and subs_answered
+
+def matches(s, account, prefs, want, binge):
+    """Whether a stream is what the viewer wants, so nothing more is waited for: it could do, and has the
+    wanted audio language (the one picked in the player, else the profile's; none wanted: any) and the
+    profile's quality (its chosen one; "best" or none: 1080p or 4K); or, through a season, the previous
+    episode's release (its binge group: the player sends it only when that one matched)."""
+    if not could_play(s, account):
+        return False
+    language = want or prefs.get("language")
+    # (Through a season: the previous episode's release, when it's in the wanted language too.)
+    if binge and s.get("bingeGroup") == binge and (not language or meets_want(s, language, prefs.get("original"))):
+        return True
+    if language and not meets_want(s, language, prefs.get("original")):
+        return False
+    quality = prefs.get("quality")
+    return s["resolution"] == quality if quality in QUALITY_STEPS else s["resolution"] in ("4K", "1080p")
+
+
+def same_file(s):
+    """What makes two add-ons' streams the same file: its torrent and name, else its name and exact size."""
+    name = (s.get("filename") or "").lower()
+    if not name:
+        return None
+    if s.get("infoHash"):
+        return ("ih", str(s["infoHash"]).lower(), name, s.get("service"))
+    return ("size", name, s["size"], s.get("service")) if s.get("sizeExact") else None
+
+
+def play_sources(ctype, vid, prefs=None, want=None, binge=None, mode="play", has_plugins=False, background=False):
+    """Every stream add-on's streams (parsed, in the add-ons' order, the same file from two add-ons once),
+    the subtitles ([(add-on, subtitle)]), how many stream add-ons are still answering, and the plugins'
+    ask when one was started ([streams], a Future, or None). Every add-on is asked at once (or its kept
+    answer used, see start_asks); those still answering go on in the background. [mode]:
+    - "play": answered as soon as one stream matches the viewer's wish (matches), else at
+      PLAY_FALLBACK_S, else once all have answered; the plugins are asked alongside once nothing is known
+      to be the title by PLUGINS_AFTER_S;
+    - "all" (a watch party's check and its player: every file this home has, the rest as the room asks
+      again): answered at the first stream known to be the title (not only at a match), else as "play";
+    - "everything" (Look for more sources): every add-on to the end of the budget, and the plugins;
+    - "again" (a player asking again): none asked, what's in by now;
+    - "look" (Home's look for a new episode's sources): answered at the first stream known to be it.
+    Subtitles: what's in when the streams answer (the subtitle add-ons are asked at once with them; any
+    later ones come with the player's next ask)."""
+    started = time.time()
+    prefs = prefs or {}
+    names = title_names(ctype, vid)
+    account = str(accounts.account_id())
+    new = mode != "again"
+    subs, _ = start_asks("subtitles", ctype, vid, names, background, kinds=("subtitle", "stream"), new=new)
+    asks, skipped = start_asks("stream", ctype, vid, names, background, new=new)
+    plugins = None
+    if mode == "everything":
+        found, left = gather(asks, started + LOOKUP_BUDGET)
+    elif mode == "again":
+        found, left = gather(asks, started)
+    else:
+        # (A watch party's check, and Home's look: at the first stream known to be it, the rest asked again for.)
+        enough = (lambda ss: any(matches(s, account, prefs, want, binge) for s in ss)) if mode == "play" else \
+            (lambda ss: any(s["_verified"] for s in ss))
+        # (A file in the wanted language that could play, but not in the quality: the others get only
+        # QUALITY_WAIT_S more; the wanted language itself is waited for to the fallback.)
+        language = want or prefs.get("language")
+        soon = [lambda ss: any(could_play(s, account) and (not language or meets_want(s, language, prefs.get("original")))
+                               for s in ss), QUALITY_WAIT_S, None] if mode == "play" else None
+        found, left = gather(asks, min(started + PLUGINS_AFTER_S, started + PLAY_FALLBACK_S) if has_plugins else
+                             started + PLAY_FALLBACK_S, enough, soon)
+        if has_plugins and left and not (enough and enough(found)) and not any(s["_verified"] for s in found):
+            at = time.time()
+            plugins = _more_pool.submit(for_me(plugin_streams), ctype, vid, at)
+            plugins.asked_at = at
+            # (Until the plugins have answered: a stuck add-on doesn't hold their answer up.)
+            found, left = gather(asks, min(started + PLAY_FALLBACK_S, at + PLUGIN_S), enough, soon, also=plugins)
+        elif has_plugins and not (enough and enough(found)) and not any(s["_verified"] for s in found):
+            # (Every add-on answered, none with a file known to be it: the plugins now.)
+            at = time.time()
+            plugins = _more_pool.submit(for_me(plugin_streams), ctype, vid, at)
+            plugins.asked_at = at
+        elif has_plugins and left and not (enough and enough(found)):
+            # (Past the plugins' time with something known to be it: on to the fallback, or to the end of the
+            # wanted language's short wait for its quality.)
+            found, left = gather(asks, started + PLAY_FALLBACK_S, enough, soon)
+    found_subs, subs_left = gather(subs, time.time() + (0 if mode == "again" else SUBTITLES_WAIT_S))
+    # (The same file from two add-ons once: the one that could play, then with AIOStreams' details, then
+    # the add-ons' order. One add-on's own copies, each through another service, all stay.)
+    streams, seen = [], {}
+    for s in found:
+        same = same_file(s)
+        at = seen.get(same) if same is not None else None
+        if at is None or streams[at]["addonIndex"] == s["addonIndex"]:
+            if same is not None and at is None:
+                seen[same] = len(streams)
+            streams.append(s)
+        elif (could_play(s, account), bool(s.get("checked"))) > (could_play(streams[at], account), bool(streams[at].get("checked"))):
+            streams[at] = s
+    return streams, found_subs, left + skipped + subs_left, plugins
 
 
 def pick_reasons(streams, prefs, binge=None):
@@ -629,7 +819,8 @@ def pick_reasons(streams, prefs, binge=None):
 def words(text):
     """[text]'s words, lower case, for comparing a title with a file name. An apostrophe joins rather
     than splits ("India's" and "Indias" are both "indias"), as file names usually leave it out."""
-    text = re.sub(r"['’`´]", "", (text or "").lower()).replace("&", " and ")
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    text = re.sub(r"['’`´]", "", text.lower()).replace("&", " and ")
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
 
 
@@ -637,6 +828,7 @@ def other_title(filename, names):
     """Whether a file name seems to be for another title: it names something else first
     ("Ancient.Civilizations.S02E04.Rise.and.Fall" for Rise and Fall). Site tags in front
     ("[Site.to]", "www.site.com -") are ignored; no file name or no title name: not suspect."""
+    names = [n for n in names or [] if len(words(n)) >= 2]
     if not filename or not names:
         return False
     name = re.sub(r"^(\s*(\[[^\]]*\]|\([^)]*\)|www\.\S+|\S+\.(com|org|net|to|in|me|cc)\b)\s*-?\s*)+", "", filename, flags=re.I)
@@ -693,25 +885,29 @@ def other_episode(s, vid):
 
 
 def title_names(ctype, vid):
-    """The names a title goes by here, to compare file names with."""
+    """The names a title goes by here, to compare file names with: TMDB's, Cinemeta's and its own
+    language's ("La casa de papel")."""
     imdb_id = vid.split(":")[0]
     known = store.title(imdb_id) or {}
-    return [n for n in (known.get("name"), cinemeta(ctype, imdb_id).get("name")) if n]
+    try:
+        original = title_extras(imdb_id, ctype).get("originalName")
+    except Exception:
+        original = None
+    return list(dict.fromkeys(n for n in (known.get("name"), cinemeta(ctype, imdb_id).get("name"), original) if n))
 
 
 def is_verified(s, vid, names):
     """Whether a stream is known to be this film or episode, so it can be played by itself: a plugin says
     so (it goes by the title's id and the exact episode); otherwise its file name has to. An episode's
-    must give this season and episode, and a film's must be there at all. AIOStreams has checked the title
-    of what it hands over from its own filters; a direct source's name (from an extra add-on, or one it
-    passes through as it is) is compared here, so it can't pass without a title to compare it with.
+    must give this season and episode, and a film's must be there at all. A stream with AIOStreams' details
+    was checked by it; any other's file name is compared with the title's names here (when they're known).
     "HD Server 3" says nothing: unverified."""
     if s.get("plugin"):
         return bool(s.get("verified"))
     if s.get("otherLength"):
         return False
     name = s["filename"]
-    if not name or (s.get("direct") and (not names or other_title(name, names))):
+    if not name or (not s.get("checked") and other_title(name, names)):
         return False
     parts = vid.split(":")
     if len(parts) != 3:
@@ -813,11 +1009,11 @@ def check_lengths(streams, runtime, episode, rank, vid=None):
     except Exception:
         account = None
     for _ in range(LENGTH_ROUNDS):
-        # (Verified ones only, as rank placed them (_tier): the others aren't tried first anyway. Not one
-        # a debrid service hasn't got yet: its link would start the download.)
+        # (Verified ones only, as rank placed them (_tier): the others aren't tried first anyway. Only one
+        # a service says is ready, or one no service is behind: any other's link could start a download.)
         # (A source with no address, as a plugin's YouTube video, has no file to read: it's left out.)
         batch = [s for s in streams if s.get("url") and s["url"] not in checked and s.get("_tier", 0) <= 1
-                 and s.get("cached") is not False][:LENGTH_CHECKED]
+                 and (s.get("cached") is True or (s.get("cached") is None and not s.get("service")))][:LENGTH_CHECKED]
         if not batch:
             break
         futures = {_length_pool.submit(file_header, s, account, vid): s for s in batch}
@@ -831,6 +1027,9 @@ def check_lengths(streams, runtime, episode, rank, vid=None):
             if info["audio"]:
                 s["fileAudio"] = info["audio"]
                 heard = True
+            # (How long it runs, for a watch party: homes with copies that run as long have the same cut.)
+            if seconds:
+                s["seconds"] = round(seconds)
             if seconds and not low <= seconds / runtime <= high:
                 s["otherLength"] = f"Runs {how_long(seconds)}, not {how_long(runtime)}"
                 found += 1
@@ -848,22 +1047,22 @@ def check_lengths(streams, runtime, episode, rank, vid=None):
 
 # The player's words when every source found seems to be another title's or episode's file.
 NOTHING_YET = "No sources found for this one yet. Try again later."
-SETTING_UP = "Setting up sources…"
 
 
 def source_tier(s, vid, names):
-    """The order sources are tried in, lowest first: verified from AIOStreams, verified from the extra
-    add-ons, a plugin's, the ones that can't be verified, and last a direct file that seems to be another
-    title or episode. A wrong episode is worse than a wait."""
+    """The order sources are tried in, lowest first: verified ones the server follows, verified files the
+    device opens itself (a free host's), a plugin's, the ones that can't be verified (another title's
+    name, or none), and last one that says it's another episode or runs far from the title's length. A
+    wrong episode is worse than a wait."""
     if s.get("plugin"):
         return 2 if s.get("verified") else 3
     if s.get("otherLength"):
         return 4
-    if s.get("direct") and (other_title(s["filename"], names) or other_episode(s, vid)):
+    if not s.get("checked") and (other_episode(s, vid) or other_title(s["filename"], names)):
         return 4
     if not is_verified(s, vid, names):
         return 3
-    return 1 if s.get("extra") else 0
+    return 1 if s.get("direct") else 0
 
 
 def youtube_id(s):
@@ -882,7 +1081,8 @@ def plugin_stream(addon, s, order):
     hints = {**(s.get("behaviorHints") or {}), "cached": True}
     yt = youtube_id(s)
     video = {"url": "", "title": "", "description": ""} if yt else {}
-    out = {**parse_stream(addon, {**s, **video, "direct": True, "behaviorHints": hints}, order), "filename": addon, "plugin": True, "hls": says.get("type") == "hls",
+    # (Named after the plugin, not a file: never matched across households by size.)
+    out = {**parse_stream(addon, {**s, **video, "direct": True, "behaviorHints": hints}, order), "filename": addon, "plugin": True, "sizeExact": False, "hls": says.get("type") == "hls",
            "verified": bool(says.get("verified")), "browser": bool(says.get("browser")), "lengthS": says.get("lengthS")}
     if yt:
         del out["url"]
@@ -905,13 +1105,17 @@ def short_error(e):
     return f"HTTP {e.code}" if isinstance(e, HTTPError) else type(getattr(e, "reason", None) or e).__name__
 
 
-def plugin_streams(ctype, vid, started):
+def plugin_streams(ctype, vid, started, kept_only=False):
     """What the household's plugins have for this title. Only asked here, for a play: never by the look
     for a new episode's sources, or for titles nobody is playing. A stream that needs headers is left out,
     as players can't send them. A plugin that fails or runs out of time counts for nothing and isn't kept
-    (an empty answer is: it looked), so the next play asks it again. Their addresses hold tokens: never logged."""
+    (an empty answer is: it looked), so the next play asks it again. Their addresses hold tokens: never logged.
+    [kept_only]: what they answered lately, none asked."""
     def ask(n, url):
-        left = LOOKUP_BUDGET - (time.time() - started)
+        if kept_only:
+            hit = cache.get(f"plugin:{account}:{n}:{vid}", PLUGIN_TTL)
+            return hit[1] if hit and isinstance(hit[1], list) else []
+        left = PLUGIN_S - (time.time() - started)
         if left < PLUGIN_MIN_S:
             # (Not an error for the play: what the add-ons found still goes out.)
             log.warning("Plugin %d not asked for %s: %.0f s left", n, vid, left)
@@ -923,12 +1127,12 @@ def plugin_streams(ctype, vid, started):
             for again in (False, True):
                 try:
                     answer = get_json(f"{base}/stream/{ctype}/{vid}.json", retries=0,
-                                      timeout=LOOKUP_BUDGET - (time.time() - started)) or {}
+                                      timeout=PLUGIN_S - (time.time() - started)) or {}
                     break
                 except Exception as e:
                     # Waking, or an old instance going away (Cloud Run's 429 or 503, a dropped
                     # connection): once more after a moment, if the play's time allows.
-                    left_after = LOOKUP_BUDGET - (time.time() - started) - PLUGIN_RETRY_S
+                    left_after = PLUGIN_S - (time.time() - started) - PLUGIN_RETRY_S
                     if again or not worth_retrying(e) or left_after < PLUGIN_MIN_S:
                         raise
                     log.info("Plugin %d: %s for %s, asking once more in %d s", n, short_error(e), vid, PLUGIN_RETRY_S)
@@ -963,71 +1167,74 @@ def meets_want(s, want, original):
     return 1 if want in ("en", original) else 0
 
 
-def play_info(ctype, vid, binge=None, more=False, audio=None):
+def play_info(ctype, vid, binge=None, more=False, audio=None, every_addon=False, again=False):
     """What the Nightcap player needs: ranked streams, subtitles matched to the best one, where to
     resume (always fresh), and the next episode. [binge] is the release the previous episode
     played, kept when it's there so quality and audio stay the same through a season. With no verified
     source, the plugins are asked too (plugin_streams). [more]: the viewer asked for every source (Look
-    for more sources): the extra add-ons' unused ones and the plugins too; remembered for PLAY_TTL, so
-    a fresh answer for the same play (new links, a reconnect) keeps them. [audio]: the language picked
+    for more sources): every add-on waited for, and the plugins too; remembered for PLAY_TTL, so a fresh
+    answer for the same play (new links, a reconnect) keeps them. [audio]: the language picked
     in the player ("hi"), "*" for the one saved for this title, or "" / None for none: files with it
-    are tried first."""
+    are tried first. [every_addon]: no answer at the first match (a watch party's check and its player:
+    the room is told every file). [again]: a player asking again while add-ons were still answering:
+    nothing asked, what's in by now (see play_sources). "pending": how many add-ons are still answering;
+    each stream's "match": whether it's what the viewer wants (the player switches to one that comes
+    later, see the TV's)."""
     started = time.time()
     # A film that isn't out yet has no sources: whatever turns up is another title of the same name
     # (an old film, a book). None are looked for; the answer says when it comes out.
     releases = film_releases(vid) if ctype == "movie" else None
     names = title_names(ctype, vid)
-    if releases is not None:
-        streams, found_subs = [], []
-    else:
-        # Asked for again after a couple of minutes: a list that has only the extra add-ons' sources
-        # (they're patchy: one sometimes answers with one source of its dozen), or none known to
-        # be this title (an extra add-on can miss a new episode for minutes at a time, and an add-on's unnamed
-        # links, "HD Server", don't play it).
-        if ask_again(cache.get(play_key(vid)), vid, names):
-            cache.drop(play_key(vid))
-        streams, found_subs, answered = cached(play_key(vid), lambda: play_sources(ctype, vid), ttl=PLAY_TTL)
-        # A failed lookup (or one AIOStreams missed) must not stick around: the next try asks again.
-        # Nor a thin one from the extra add-ons alone (one source that may not play).
-        thin = len(streams) <= THIN_ANSWER and all(s.get("direct") for s in streams)
-        if not streams or not answered or thin:
-            cache.drop(play_key(vid))
     settings = store.profile_settings(me())
     prefs = {"quality": settings.get("quality"),
              "language": LANGUAGE_FOR_AUDIO.get(settings.get("audio_language") or "English"),
              "original": original_language(vid.split(":")[0], ctype)}
     imdb_id = vid.split(":")[0]
     known = store.title(imdb_id) or {}
-    if more and releases is None:
-        cache.put(more_key(vid), True)
-    everything = releases is None and (more or bool(cache.get(more_key(vid), PLAY_TTL)))
-    has_plugins = any(a.get("lastResort") for a in account_addons()) if releases is None else False
-    # What this play didn't ask, or didn't use, that the viewer may ask for.
-    more_to_ask = not everything and releases is None and bool(streams) and (
-        extras_left_unused(accounts.account_id(), vid) or (has_plugins and any(is_verified(s, vid, names) for s in streams)))
-    # Asked for every source: the plugins start now, alongside the extra add-ons (which can take the
-    # whole budget), not after them.
-    plugins_early = _more_pool.submit(for_me(plugin_streams), ctype, vid, started) if everything else None
-    if everything:
-        have = {s["url"] for s in streams}
-        extras = [parse_stream(addon, s, 500 + i) for i, (addon, s) in enumerate(extra_streams(ctype, vid, started))
-                  if s.get("url") and s["url"] not in have]
-        streams = streams + [s for i, s in enumerate(extras) if s["url"] not in {x["url"] for x in extras[:i]}]
-    verified = sum(is_verified(s, vid, names) for s in streams)
-    asked = releases is None and (not verified or everything)
-    from_plugins = plugins_early.result() if plugins_early else plugin_streams(ctype, vid, started) if asked else []
-    if releases is not None:
-        log.info("Play %s: not out yet (%s), no sources looked for", vid, releases or "no date")
-    else:
-        log.info("Play %s: %d verified, %d not, %s%s", vid, verified, len(streams) - verified,
-                 f"{len(from_plugins)} from plugins" if asked else "plugins not asked",
-                 ", every source (asked for more)" if everything else ", more to ask" if more_to_ask else "")
     try:
         st = library_state(imdb_id)
     except Exception:
         log.exception("Couldn't read watch state for %s", vid)
         st = {}
     want = st.get("audioPick") if audio == "*" else audio or None
+    if more and releases is None:
+        cache.put(more_key(vid), True)
+    everything = releases is None and not again and (more or bool(cache.get(more_key(vid), PLAY_TTL)))
+    has_plugins = any(a.get("lastResort") for a in account_addons()) if releases is None else False
+    # Asked for every source: the plugins start now, alongside the add-ons (which can take the whole
+    # budget), not after them.
+    plugins_early = _more_pool.submit(for_me(plugin_streams), ctype, vid, started) if everything else None
+    account = str(accounts.account_id())
+    plugins = None
+    if releases is not None:
+        streams, found_subs, left = [], [], 0
+    else:
+        mode = "everything" if everything else "again" if again else "all" if every_addon else "play"
+        streams, found_subs, left, plugins = play_sources(ctype, vid, prefs, want, binge, mode, has_plugins)
+    verified = sum(s["_verified"] for s in streams)
+    matched = any(matches(s, account, prefs, want, binge) for s in streams)
+    # The plugins: asked alongside when nothing was known to be the title (waited for unless something
+    # matches: they go on, and come with the player's next ask); every source asked for; a player asking
+    # again gets what they had by then.
+    if plugins_early:
+        from_plugins = plugins_early.result()
+    elif plugins and not matched and not verified:
+        try:
+            # (Their own time, from when they were asked.)
+            from_plugins = plugins.result(timeout=max(0, plugins.asked_at + PLUGIN_S - time.time()))
+        except Exception:
+            from_plugins = []
+    else:
+        from_plugins = plugin_streams(ctype, vid, started, kept_only=True) if has_plugins else []
+    asked = plugins_early is not None or plugins is not None
+    # What the viewer may ask for (Look for more sources): the plugins, when this play didn't ask them.
+    more_to_ask = not everything and releases is None and bool(streams) and has_plugins and not asked and verified > 0
+    if releases is not None:
+        log.info("Play %s: not out yet (%s), no sources looked for", vid, releases or "no date")
+    else:
+        log.info("Play %s: %d verified, %d not, %s%s", vid, verified, len(streams) - verified,
+                 f"{len(from_plugins)} from plugins" if asked else "plugins not asked",
+                 ", every source (asked for more)" if everything else ", more to ask" if more_to_ask else "")
     # Files of this household's seen gone lately (store.file_health): a dead one goes after the rest.
     try:
         health = store.file_health(str(accounts.account_id()), vid) if streams or from_plugins else {}
@@ -1050,16 +1257,30 @@ def play_info(ctype, vid, binge=None, more=False, audio=None):
     # first few, before any is tried.
     if releases is None:
         streams = check_lengths(streams, title_runtime(ctype, vid, known), ctype == "series", rank, vid)
+    # What the viewer wants: by the one rule, and not a file found to be another cut or episode; none with
+    # the quality as well: the wanted language alone (it beats quality), so the player keeps to it.
     for s in streams:
-        s.pop("_tier", None)
+        s["match"] = not s.get("plugin") and not s.get("otherLength") and not (not s.get("checked") and other_episode(s, vid)) \
+            and matches(s, account, prefs, want, binge)
+    language = want or prefs.get("language")
+    if language and not any(s["match"] for s in streams):
+        for s in streams:
+            s["match"] = not s.get("plugin") and not s.get("otherLength") and could_play(s, account) \
+                and bool(meets_want(s, language, prefs.get("original")))
+    for s in streams:
+        for k in ("_tier", "_verified", "addonIndex"):
+            s.pop(k, None)
     why = pick_reasons(streams, prefs, binge)
     # A file that says it's another episode is never played by itself (the TV tries the others);
     # it's left in the list, marked, for picking by hand (a name can be misread).
     streams = [{**s, "label": stream_label(s) or s["filename"], "verified": is_verified(s, vid, names),
                 # (A file seen gone: "dead" twice, 30 min apart, tried last; "seen" once lately, last in its group.)
                 **({health[s["key"]]: True} if s["key"] in health else {}),
-                **({"otherEpisode": other} if s.get("direct") and (other := other_episode(s, vid)) else {})}
+                **({"otherEpisode": other} if not s.get("checked") and (other := other_episode(s, vid)) else {})}
                for s in streams]
+    for s in streams:
+        # (Only the server's own note.)
+        s.pop("checked", None)
     subtitles = parse_subtitles(found_subs, streams[0]["filename"] if streams else "")
     same = ctype == "movie" or st.get("video_id") == vid
     meta = cinemeta(ctype, vid.split(":")[0])
@@ -1075,9 +1296,7 @@ def play_info(ctype, vid, binge=None, more=False, audio=None):
         "streams": streams, "subtitles": subtitles, "why": why,
         # What the player says when none of them would be tried by itself (each another episode's file,
         # or far from its length): plain words for the viewer, not why (the Source list still has them).
-        # (None found while the household's sources are still being set up: that's said instead.)
-        "notice": (NOTHING_YET if streams and all(s.get("otherEpisode") or s.get("otherLength") for s in streams)
-                   else SETTING_UP if not streams and releases is None and sources.setting_up(accounts.account_id()) else None),
+        "notice": NOTHING_YET if streams and all(s.get("otherEpisode") or s.get("otherLength") for s in streams) else None,
         # The audio language wanted (a code, "en"), and the title's original one: a player that can't
         # pick an audio track (a browser) prefers files in that language alone.
         "audioLanguage": prefs["language"] or prefs["original"], "originalLanguage": prefs["original"],
@@ -1092,6 +1311,18 @@ def play_info(ctype, vid, binge=None, more=False, audio=None):
         "finishedEpisodes": len(store.ticks(me(), vid.split(":")[0])) if ctype == "series" else None,
         # A film that isn't out yet: when it comes out ("2026-11-04", "" if not known). No streams then.
         **({"releases": releases} if releases is not None else {}),
-        # Sources this play didn't ask or use (the plugins, the extra add-ons): asked for with ?more=1.
+        # Sources this play didn't ask (the plugins): asked for with ?more=1.
         **({"moreSources": True} if more_to_ask else {}),
+        # Add-ons still answering: the player asks again (held until one more has answered), and switches
+        # to a stream that matches when the one playing doesn't, within switchWithinMs of its start, unless
+        # their lengths are further apart than switchLengthDiffMs.
+        "pending": left, "switchWithinMs": S.playback.switch_within_seconds * 1000,
+        # The profile's quality ("1080p", or "best"): a watch party's host prefers it in the party's file.
+        "quality": prefs["quality"] if prefs["quality"] in QUALITY_STEPS else "best",
+        "switchLengthDiffMs": S.playback.switch_length_diff_seconds * 1000,
+        # The last this-percent of an episode the player looks up the next one in (see defaults.toml).
+        "nextLookupPercent": S.playback.next_episode_lookup_percent,
+        # A language picked in Audio: how many versions the player may switch to and check, and for how long.
+        "audioPickSwitches": S.playback.audio_pick_switches, "audioPickChecks": S.playback.audio_pick_checks,
+        "audioPickMs": S.playback.audio_pick_seconds * 1000,
     }

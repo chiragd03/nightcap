@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Watching a channel: the picture fills the screen. Any key first brings up its name (top left),
-     the buttons (middle: Pause, an event's channel, My channels) and the row's channels (bottom);
+     the buttons (middle: Pause, an event's channel, My channels, Watch together) and the row's channels (bottom);
      an event's channel button pops up its channels, like the player's Source panel. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -329,6 +329,86 @@
                         android:shadowColor="#B3000000"
                         android:shadowRadius="6"
                         android:text="My channels"
+                        android:textAllCaps="true"
+                        android:textColor="@color/live_label_fg"
+                        android:textSize="8.5sp" />
+                </LinearLayout>
+
+                <!-- Watch together (outside a party: starts one on this channel); in a party: Party, with
+                     how many are in it, opening the Party panel. -->
+                <LinearLayout
+                    android:id="@+id/actParty"
+                    android:layout_width="132dp"
+                    android:layout_height="wrap_content"
+                    android:clipChildren="false"
+                    android:focusable="true"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <FrameLayout
+                        android:layout_width="96dp"
+                        android:layout_height="96dp"
+                        android:clipChildren="false"
+                        android:duplicateParentState="true">
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="match_parent"
+                            android:alpha="0"
+                            android:background="@drawable/live_disc_halo"
+                            android:tag="halo" />
+
+                        <FrameLayout
+                            android:layout_width="62dp"
+                            android:layout_height="62dp"
+                            android:layout_gravity="center"
+                            android:background="@drawable/live_disc_bg"
+                            android:clipChildren="false"
+                            android:duplicateParentState="true"
+                            android:tag="disc">
+
+                            <ImageView
+                                android:layout_width="24dp"
+                                android:layout_height="24dp"
+                                android:layout_gravity="center"
+                                android:duplicateParentState="true"
+                                android:importantForAccessibility="no"
+                                android:src="@drawable/ic_nav_party"
+                                android:tint="@color/live_action_fg" />
+
+                            <TextView
+                                android:id="@+id/actPartyCount"
+                                android:layout_width="wrap_content"
+                                android:layout_height="18dp"
+                                android:layout_gravity="top|end"
+                                android:layout_marginTop="-3dp"
+                                android:layout_marginEnd="-5dp"
+                                android:background="@drawable/live_party_count"
+                                android:fontVariationSettings="'wght' 800"
+                                android:gravity="center"
+                                android:includeFontPadding="false"
+                                android:minWidth="18dp"
+                                android:paddingHorizontal="5dp"
+                                android:textColor="#1A1206"
+                                android:textSize="10sp"
+                                android:visibility="gone" />
+                        </FrameLayout>
+                    </FrameLayout>
+
+                    <TextView
+                        android:id="@+id/actPartyLabel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="-6dp"
+                        android:duplicateParentState="true"
+                        android:ellipsize="end"
+                        android:fontVariationSettings="'wght' 700"
+                        android:letterSpacing="0.14"
+                        android:maxLines="1"
+                        android:maxWidth="128dp"
+                        android:shadowColor="#B3000000"
+                        android:shadowRadius="6"
+                        android:text="Watch together"
                         android:textAllCaps="true"
                         android:textColor="@color/live_label_fg"
                         android:textSize="8.5sp" />

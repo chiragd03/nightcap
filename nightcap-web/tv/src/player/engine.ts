@@ -38,14 +38,31 @@ export type Events = {
   error(why: string, o?: { retry?: boolean }): void
   /** The file's audio or subtitle tracks are known or changed. */
   tracks(): void
+  /** (Opened held, in a watch party) its first picture is up, paused, where the party asked for it. */
+  firstPicture?(): void
+  /** It was asked to play (the 'play' event): before it plays, or not at all. */
+  played?(): void
+  /** Its speed changed. */
+  rate?(rate: number): void
+  /** It jumped, from [fromMs] to [toMs]. */
+  sought?(fromMs: number, toMs: number): void
   /** A subtitle line from the file's own track (null: none showing). */
   cue(text: string | null): void
+}
+
+/** A watch party's open: [hold] says where its first picture should be (ms), asked as it gets there. It
+ * isn't played: once paused there with its picture up, firstPicture() says so. */
+export type OpenOptions = {
+  hold?: () => number
+  /** Whether a picture already at [ms] is in place for the party (a stream loaded from its spot, a moment
+   * ahead): it then waits there, not moved again. */
+  near?: (ms: number) => boolean
 }
 
 export interface Engine {
   /** [hls]: an HLS stream (its address, a playback link, may not say). [youtube]: a YouTube video's id
    * instead of an address (from an add-on; only the engine createEngine gives takes it). */
-  open(url: string, startMs: number, hls?: boolean, youtube?: string, hlsConfig?: object): void
+  open(url: string, startMs: number, hls?: boolean, youtube?: string, hlsConfig?: object, o?: OpenOptions): void
   play(): void
   pause(): void
   isPaused(): boolean
@@ -63,6 +80,20 @@ export interface Engine {
   currentText(): string | null
   selectText(id: string | null): void
   setVolume(v: number): void
+  /** Plays a little faster or slower (a watch party keeping in step); 1 is its own speed. */
+  setRate(rate: number): void
+  /** Whether it can (YouTube's player has no speeds close enough to 1; a TV whose player ignores or undoes
+   * them, found out on the file playing). */
+  canRate(): boolean
+  /** A watch party's own mute (while a file opens), on top of the volume. */
+  setMuted(muted: boolean): void
+  /** Waiting for more of the file (since 'waiting', until it plays again). */
+  isBuffering(): boolean
+  /** A live stream's playlist as hls.js read it (the variant playing), or null (not hls.js, or not read yet):
+   * a live watch party places its moment in it. */
+  liveDetails?(): unknown
+  /** (A live stream numbered by segments only) stays on the variant playing: its moments are that one's. */
+  pinLevel?(): void
   setFit(fit: Fit): void
   stop(): void
   destroy(): void

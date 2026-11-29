@@ -4,7 +4,7 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from . import accounts, cache, recommend, store
+from . import accounts, cache, party, recommend, store
 from .config import S
 from .ai import available as ai_available, usage_summary
 from .context import me, scoped
@@ -25,9 +25,10 @@ def profile_json(p):
 
 
 def profile_list(account_id, profile_id=None):
-    """Who's watching: the account's profiles, and which one this request is for (if it named one)."""
+    """Who's watching: the account's profiles, which one this request is for (if it named one), and its
+    watch parties' relays and timings (see party.party_settings)."""
     return {"profiles": [profile_json(p) for p in store.profiles(account_id)],
-            "me": str(profile_id) if profile_id else None}
+            "me": str(profile_id) if profile_id else None, "party": party.party_settings(account_id)}
 
 
 # Player choices kept with the profile. The TV applies the audio and subtitle tracks; the server
@@ -45,7 +46,9 @@ def profile_page():
     return {**profile_json(p), "still": settings_still(), "weatherCity": city, "aiAvailable": ai,
             # The admin sees what the AI costs, each profile's share, and the account's own settings.
             "usage": usage_summary() if p["is_admin"] and ai else None,
-            "account": accounts.settings() if p["is_admin"] else None,
+            # (Not the household's party relays: they're changed on their own, by any profile, and the
+            # account's settings are sent back as they're given here.)
+            "account": {k: v for k, v in accounts.settings().items() if k != "party_relays"} if p["is_admin"] else None,
             "settings": {**home_settings(), **widget_settings(p), **{k: raw[k] for k in PLAYER_SETTINGS if k in raw}},
             "options": {"languages": [{"code": c, "name": n} for c, n in LANGUAGE_ROWS.items()],
                         "countries": [{"code": c, "name": n} for c, n in COUNTRY_NAMES.items()]}}

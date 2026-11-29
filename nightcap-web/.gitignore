@@ -23,5 +23,6 @@ dist-ssr
 *.sln
 *.sw?
 
-# The optional handler (privateHandler.ts), never kept in git
+# The optional Live TV handler, never kept in git; and the extension file built from it (scripts/build-extension.mjs)
 src/private/
+dist-extension/

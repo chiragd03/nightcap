@@ -93,6 +93,20 @@
             android:paddingHorizontal="56dp"
             android:paddingBottom="32dp">
 
+            <!-- The title line: the title on the left; a watch party's strip on the right. -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:clipChildren="false"
+                android:clipToPadding="false"
+                android:gravity="bottom">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
             <!-- The show and episode number (films: hidden). -->
             <TextView
                 android:id="@+id/eyebrow"
@@ -128,6 +142,22 @@
                 android:ellipsize="end"
                 android:textColor="@color/muted"
                 android:textSize="9sp" />
+            </LinearLayout>
+
+            <!-- A watch party: faces, how many are watching, what's happening (OK: the party's panel).
+                 Watching alone, where parties are set up: "Watch together". Filled in by the code. -->
+            <LinearLayout
+                android:id="@+id/partyStrip"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="16dp"
+                android:background="@drawable/pill_bg_round"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:paddingStart="7dp"
+                android:paddingEnd="16dp"
+                android:visibility="gone" />
+            </LinearLayout>
 
             <!-- The round play/pause button, centred on the timeline beside it. -->
             <LinearLayout
@@ -257,6 +287,7 @@
                         style="@style/PlayerChip.Icon"
                         android:drawableStart="@drawable/ic_pl_picture"
                         android:text="Picture" />
+
                 </LinearLayout>
 
                 <TextView
@@ -467,6 +498,17 @@
         android:paddingVertical="6dp"
         android:textColor="@color/text"
         android:textSize="10sp" />
+
+    <!-- A watch party's happenings, top left: your own pace (stays while it lasts), then who joined,
+         paused, jumped (each fades after a few seconds). -->
+    <LinearLayout
+        android:id="@+id/partyToasts"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="56dp"
+        android:layout_marginTop="28dp"
+        android:orientation="vertical" />
 
     <!-- Audio, subtitle, source and picture choices: a glass card on the right. -->
     <LinearLayout

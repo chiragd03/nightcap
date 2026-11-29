@@ -21,9 +21,6 @@ port = 7171                  # PORT
 discovery_port = 7171        # DISCOVERY_PORT: at home, the UDP port TVs ask on
 advertise_port = 0           # ADVERTISE_PORT: the port TVs are told to use (a NodePort); 0 = same as port
 public_url = ""              # PUBLIC_URL: "https://nightcap.example.com"; empty = worked out per request
-# OWN_AIOSTREAMS_URL: your own AIOStreams' address, if this server has one ("http://localhost:3000");
-# empty = none, and households give their own
-own_aiostreams_url = ""
 # PLUGIN_URLS: the plugins running next to this server that it may reach on a private address, as
 # exact host:port pairs, comma-separated ("my-addon:8080,127.0.0.1:8081"); nothing else on those hosts
 plugin_urls = ""
@@ -39,6 +36,8 @@ max_import_bytes = 104857600 # MAX_IMPORT_BYTES: the largest households file to 
 [household]
 max_profiles = 6             # a household that has more already keeps them
 max_devices = 15             # TVs and browsers; one joining again in place of its old entry doesn't count twice
+free_browser_after_days = 60 # a household at its most devices: a browser unused this long makes room for one joining
+remove_unused_min_days = 7   # the admin's "Remove unused devices": devices unused at least this long
 max_addons = 20              # stream add-ons, and subtitle add-ons, each
 invite_hours = 24            # how long an invite's code works
 max_open_invites = 10
@@ -106,7 +105,7 @@ because_rows = 4             # BECAUSE_ROWS: Because you watched rows built
 rows = 30                    # Home's rows at most
 page_rows = 25               # the Shows and Movies pages' rows at most
 featured = 6                 # titles in the big picture at the top
-continue_watching = 12
+continue_watching = 20
 
 [home.language_rows]
 # The language rows a profile can pick (TMDB language codes; "anime" is Japanese animation).
@@ -138,6 +137,40 @@ AU = "Australia"
 lookup_budget_seconds = 55
 link_extra_hours = 2         # a play link works for the title's running time plus this
 link_min_hours = 3           # and for at least this long, however short the title
+# Every stream add-on is asked at once. The play starts as soon as one stream matches the profile's audio
+# language and quality; with none by play_fallback_seconds, the best one found plays (it says the wanted
+# one wasn't found yet). Keep it well under 90: the TV waits 90 seconds for the first answer.
+play_fallback_seconds = 60
+# The add-ons still answering keep going in the background; the player asks again (each ask held open
+# up to poll_wait_seconds, answered as soon as one more add-on has answered), and switches to the wanted
+# version when one comes within switch_within_seconds of the start.
+poll_wait_seconds = 25
+switch_within_seconds = 300
+# Not switched to when its length is further than this from the one playing (another cut).
+switch_length_diff_seconds = 120
+# The next episode's sources are looked up in the last this-percent of an episode (25: the last 11 minutes
+# of a 45-minute one), so skipping to it in the credits starts it at once. The TVs keep a lookup 15
+# minutes, so they start no earlier than 12 minutes before the end, and no later than 3.
+next_episode_lookup_percent = 25
+# A language picked in the player's Audio that only other versions have: each version claiming it is
+# checked afresh just before it's switched to (still the file, in that language, the right length), and
+# the next one tried if it won't do; at most this many switches and checks, within this long, per pick.
+audio_pick_switches = 3
+audio_pick_checks = 8
+audio_pick_seconds = 90
+
+# ---------- Watch parties ----------
+
+[party]
+# How the TVs time a watch party (sent to them with the profile list). Whole seconds, each within its
+# range (else the server doesn't start). A party follows its host's countdown and jump wait. The party
+# relay itself isn't a setting: the setup writes it into the database (the party_relay table, see API.md).
+countdown_seconds = 3        # 2 to 10: a film's first start is counted down this long (3-2-1) on every TV
+jump_wait_seconds = 6        # 4 to 20: a jump in a playing party lands this far ahead (TVs refill meanwhile), and everyone starts there together
+stall_wait_seconds = 20      # 5 to 60: the host's TV, fallen behind, holds everyone paused at most this long
+behind_seconds = 3           # 2 to 30: a TV further behind than this is "behind" (its viewer chooses: catch up or own pace)
+join_give_up_seconds = 45    # 15 to 120: a party a TV can't get into in this long (its relay unreachable) is given up on
+good_match_seconds = 60      # 15 to 300: the host's Start says "still finding a good match" this long, then "the best found"
 
 # ---------- App updates ----------
 # The Android TV app's releases: the newest release of this GitHub repository (owner/name) whose tag
@@ -149,6 +182,14 @@ releases = "chiragd03/nightcap"  # APP_RELEASES: "" = TVs are never offered an u
 tag_prefix = "tv-v"              # the app's release tags: tv-v1.4
 check_minutes = 60               # how long the newest app release's details are kept before GitHub is asked again
 
+[extensions]
+# Optional plug-ins loaded as the server starts (see extensions.py), with GITHUB_TOKEN.
+repo = ""                        # NIGHTCAP_EXTENSIONS_REPO: "owner/repo" whose releases hold extensions-<server version>.tar.gz; "" = none
+key = ""                         # NIGHTCAP_EXTENSIONS_KEY: the Ed25519 public key (32 bytes, base64) the bundle's signature (.sig) is checked with; "" = none loaded
+retry_first_minutes = 1.0        # one that didn't load is tried again after this long, then twice as long each time,
+retry_most_minutes = 60.0        #   up to this long, until it loads
+ticket_seconds = 300             # how long a device's ticket to load the bundle's web files lasts
+
 # ---------- Live TV ----------
 
 [livetv]
@@ -159,6 +200,8 @@ max_channels = 20000         # lines read from one list; the rest are left out
 refresh_hours = 24           # a list is read again when Live TV is opened and it's older than this
 min_refresh_hours = 0.25     # the least a list's Advanced settings may set
 refresh_choices_minutes = [15, 60, 360, 1440]   # what a list's Advanced settings offer
+read_before_play_most_hours = 1   # a list read again at least this often, due, is read again before a channel of it plays (its addresses may have expired)…
+read_before_play_seconds = 15     # …waited for this long at most (then its last copy plays)
 rows = 6                     # rows of a kind of channel (News, Music…) on the Live TV page, after My channels
 row_size = 20
 fails_to_hide = 2            # a channel that failed to play this many times in a row is hidden…
@@ -204,17 +247,20 @@ season_length_days = 7
 account_settings_seconds = 60
 account_of_hours = 24
 device_key_seconds = 300     # a removed device's key keeps working up to this long
-sources_minutes = 20         # a title's sources; also how long "Look for more sources" remembers its extras
+sources_minutes = 20         # an add-on's answer for a title with sources known to be it; how long "Look for more sources" is remembered
 plugin_minutes = 20
-extras_only_minutes = 2      # sources from the extra add-ons alone, or none verified, are asked again after this
+extras_only_minutes = 2      # an add-on's answer with none known to be the title (or just one) is asked again after this
+empty_answer_seconds = 30    # an add-on's answer with nothing in it is asked again after this
+thin_answer_streams = 1      # an add-on's answer with this few streams, none known to be the title, is asked once more
+addons_minutes = 60          # the household's add-on list (manifests read)
+addons_missing_minutes = 3   # …while one of them doesn't answer
 not_found_seconds = 60
 new_episode_recheck_minutes = 30  # an episode out (or maybe out early): its add-ons are asked again after this…
 new_episode_check_days = 2   # …for this long after it's out (until then it doesn't count as new)
 new_episode_early_hour = 12  # an episode with only an air date: looked for from this hour (UTC) of its day, and out once found
 
 [advanced.timeouts]
-# Seconds unless named otherwise. Keep lookup_budget_seconds (above) > aiostreams_setup_wait_seconds
-# and > plugin_seconds, and link_resolve_seconds under the players' 30-second start timeout.
+# Seconds unless named otherwise. Keep lookup_budget_seconds (above) > plugin_seconds, and link_resolve_seconds under the players' 30-second start timeout.
 http_seconds = 20            # any outside service, unless named here
 http_retries = 2
 addon_manifest_seconds = 8
@@ -222,9 +268,6 @@ cinemeta_search_seconds = 8
 tvmaze_seconds = 10
 tvmaze_episodes_seconds = 15
 netflix_seconds = 60
-aiostreams_seconds = 30
-aiostreams_setup_wait_seconds = 40
-aiostreams_repair_every_seconds = 300
 addon_test_seconds = 10
 addon_test_sleeping_seconds = 30   # for an add-on on a free host that sleeps
 link_resolve_seconds = 15
@@ -233,18 +276,26 @@ link_resolved_minutes = 60
 length_check_seconds = 5      # reading the first sources' lengths as a play is answered (none kept waiting longer)
 audio_check_seconds = 12      # reading the versions' track lists when a viewer picks another language
 database_connect_seconds = 10
+extensions_seconds = 5        # the server waits this long for the extensions' first try as it starts (slower: it starts without them, and they're loaded once they're in)
 ai_key_check_seconds = 30     # a key is tested with one small answer from the model
 plugin_seconds = 42          # under lookup_budget_seconds
 plugin_min_seconds = 5
 plugin_retry_seconds = 3
 thin_retry_seconds = 3
+addon_ask_seconds = 100      # one ask of a stream add-on: at most this long (it answers in the background)
+quality_wait_seconds = 13    # a file in the wanted language but not the quality: the others get this much longer
+plugins_after_seconds = 30   # the plugins are asked when nothing known to be the title has come by then, or every add-on answered without one
+addon_failed_seconds = 60    # an add-on that failed (or didn't answer in time) isn't asked again for this long by Home
+subtitles_wait_seconds = 8   # subtitles waited for at most this long after the streams are in (later ones come with the next ask)
 livetv_list_seconds = 20     # reading a channel list
 
 [advanced.pools]
 # How many at once. More database connections need a database that allows them.
 database_connections = 6
 database_idle_seconds = 120  # a database connection unused this long is closed (below Neon's 5 minutes)
-addon_requests = 12
+addon_requests = 64          # each: a play's, and Home's refresh's (their own); an ask may run minutes
+addon_manifests = 8          # reading the add-ons' manifests
+request_threads = 200        # requests answered at once (players' asks for more are held open a while)
 source_lookups = 4
 more_sources = 4
 

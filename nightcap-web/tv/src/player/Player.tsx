@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { ICON_CHECK_MS, mayToggle, moving, PlayButton, TOGGLE_SETTLE_MS } from './playButton'
 import { languageName, trackLanguages, twoLetter } from '../../../src/player/languages'
 import { Progress, SAVE_EVERY_MS, SwitchMark, nearEnd, sameSubtitle, subtitleText, watchdog, type ProgressPart } from '../../../src/player/playback'
 import {
@@ -13,6 +14,8 @@ import type { Card } from '../pages'
 import { holdAwake, holdSeeThrough, isAsking, setPlaying } from '../playing'
 import Icon from '../ui/Icon'
 import { later } from '../ui/Notice'
+import { openParty } from '../party/open'
+import type { PlayerParty, PlayerPort } from '../../../src/party/inPlayerCore'
 import { createEngine, LANG_NAMES, type Engine, type Events, type Fit, type Track } from './engine'
 import * as prefs from './prefs'
 import { clock, type Stream, type Subtitle } from './sources'
@@ -26,6 +29,11 @@ import './Player.css'
 // next, and the one-time questions. Which file plays, and everything about trying, waiting and giving
 // up, is the shared session's (src/player/session.ts); this draws
 // it and plays what it asks for on the TV's own player (engine.ts).
+//
+// In a watch party (opened from its room) it follows the party (the Android TV's WatchActivity in a party):
+// the party's film player (party/inPlayer.ts) drives play, pause and jumps; files open held on their first
+// picture at the party's spot; nothing comes next by itself; the party's strip, panel, 3-2-1 and toasts
+// over it (PartyFilm).
 
 export type Source = { origin: string; row?: string; slot?: number; requestId?: string; modelVersion?: string }
 
@@ -63,6 +71,8 @@ type Panel = 'audio' | 'subtitles' | 'quality' | 'picture' | 'episodes'
 type Handlers = {
   playing(): void; started(): void; paused(): void; waiting(): void; time(ms: number): void; length(ms: number): void
   ended(): void; error(why: string, o?: { retry?: boolean }): void; tracks(): void; leave(): void; pickSubs(force: boolean): void
+  syncPlayIcon(): void
+  firstPicture(): void; played(): void; rate(r: number): void; sought(from: number, to: number): void
 }
 type Row = { key: string; label: string; detail?: string; chosen?: boolean; header?: boolean; run?: () => void
   /** The Timing row: Left/Right move the subtitles. */
@@ -72,21 +82,80 @@ type Row = { key: string; label: string; detail?: string; chosen?: boolean; head
   /** An episode's still (96 x 54 dp), and its progress bar (0-1). */
   still?: string | null; progress?: number }
 
-export default function Player({ type, id, name, episode, art, binge = null, source = { origin: 'direct' }, carry = {} }: {
+type Props = {
   type: 'movie' | 'series'; id: string; name: string; episode?: string; art?: string; binge?: string | null; source?: Source
   /** What the episode before handed on: the audio pick, quality, subtitles (Session.carry()). */
   carry?: Carry
-}) {
+  /** Opened from the watch party's room: in the party, if this TV is still in one playing [id]. */
+  party?: boolean
+}
+type PartyMod = typeof import('../party/inPlayer')
+const noSubscribe = () => () => {}
+const noParty = () => ''
+
+/** The player; for a watch party (from its room), the party's part loaded first. */
+export default function Player(props: Props) {
   const nav = useNav()
-  // (A note left for later waits for the screen after it.)
   usePlayerScreen()
+  const [mod, setMod] = useState<PartyMod | null | undefined>(props.party ? undefined : null)
+  useEffect(() => {
+    if (!props.party) return
+    let off = false
+    import('../party/inPlayer').then(async m => { await m.prepare(); if (!off) setMod(m.playsIn(props.id) ? m : null) }, () => { if (!off) setMod(null) })
+    return () => { off = true }
+  }, [])
+  useKeys(key => { if (mod === undefined) { if (key === 'back') nav.pop(); return true } })
+  if (mod === undefined) {
+    return (
+      <div className="player">
+        <div className="player-loading">
+          {props.art && <img className="player-art" src={props.art} alt="" onError={ev => { ev.currentTarget.style.display = 'none' }} />}
+          <span className="player-scrim" />
+          <div className="player-loading-text">
+            <b className="player-name">{props.name}</b>
+            {props.episode && <span className="player-episode">{props.episode}</span>}
+          </div>
+        </div>
+      </div>
+    )
+  }
+  return <PlayerView {...props} partyMod={mod} />
+}
+
+function PlayerView({ type, id, name, episode, art, binge = null, source = { origin: 'direct' }, carry = {}, partyMod }: Props & { partyMod: PartyMod | null }) {
+  const nav = useNav()
+  // (A note left for later waits for the screen after it: usePlayerScreen, in Player.)
   const box = useRef<HTMLDivElement>(null)
   const parts = id.split(':')
   const isEpisode = type === 'series' && parts.length === 3
 
+  // ---------- The watch party ----------
+
+  // In a watch party: the party's film player, and the session's host made the party's (party/inPlayer.ts).
+  const pp = useRef<PlayerParty | null>(null)
+  const port = useRef<PlayerPort>(null as unknown as PlayerPort)
+  if (partyMod && !pp.current) pp.current = partyMod.forPlayer(id, tvHost, {
+    timeMs: () => port.current.timeMs(), lengthMs: () => port.current.lengthMs(), isPlaying: () => port.current.isPlaying(),
+    buffering: () => port.current.buffering(), play: () => port.current.play(), pause: () => port.current.pause(),
+    seekTo: ms => port.current.seekTo(ms), setRate: r => port.current.setRate(r), canRate: () => port.current.canRate!(),
+    setMuted: m => port.current.setMuted(m), note: t => port.current.note(t), title: () => port.current.title(),
+    otherTitle: () => port.current.otherTitle(),
+  })
+  const fp = pp.current?.film ?? null
+  // (Drawn again when the party starts or stops being this player's.)
+  useSyncExternalStore(partyMod ? partyMod.subscribe : noSubscribe, partyMod ? () => String(!!fp?.inParty) : noParty)
+  const inParty = !!fp?.inParty
+  /** In a party now (read when called: a callback may run after it ended). */
+  const partyOn = () => !!fp?.inParty
+  // (Everyone hears the party's language, whatever this profile usually picks; never kept as its pick.)
+  const carried = (): Carry => {
+    const language = pp.current?.language()
+    return language ? { ...carry, pick: language } : carry
+  }
+
   // ---------- The session ----------
 
-  const fresh = () => new Session(type, id, binge, carry, prefs.subtitles(), tvHost)
+  const fresh = () => new Session(type, id, pp.current ? null : binge, carried(), prefs.subtitles(), pp.current?.host ?? tvHost)
   const session = useRef<Session>(null as unknown as Session)
   if (!session.current) session.current = fresh()
   const s = session.current
@@ -104,7 +173,9 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
   /** The last save is made (finished, or handed over): nothing saves after it. */
   const saidBye = useRef(false)
 
-  const [paused, setPaused] = useState(false)
+  const [paused, setPaused] = useState(true)
+  /** The round button: set from the player (see playButton.ts). [paused] is what it shows. */
+  const [button] = useState(() => new PlayButton(() => performance.now(), playing => setPaused(!playing)))
   const [waiting, setWaiting] = useState(false)
   const [spinner, setSpinner] = useState(false)
   const [time, setTime] = useState(0)
@@ -138,6 +209,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     hide: 0 as unknown as ReturnType<typeof setTimeout>, scrub: 0 as unknown as ReturnType<typeof setTimeout>,
     tracks: 0 as unknown as ReturnType<typeof setTimeout>, subs: [] as ReturnType<typeof setTimeout>[],
     rating: 0 as unknown as ReturnType<typeof setTimeout>, exit: 0 as unknown as ReturnType<typeof setTimeout>,
+    settled: 0 as unknown as ReturnType<typeof setTimeout>,
   }).current
   /** Per file: whether it was opened in the wanted track, put right, and its subtitles picked. */
   const perFile = useRef({ attempt: -1, opened: false, corrected: false, subsPicked: false })
@@ -169,6 +241,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     timers.subs.forEach(clearTimeout)
     clearTimeout(timers.rating)
     clearTimeout(timers.exit)
+    clearTimeout(timers.settled)
     subsLoad.current++
   }
 
@@ -218,9 +291,17 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
   // length taken: a file opening, maybe an error clip, never measures where it got to.)
   const duration = () => (session.current.view.open?.youtube || !playingNow() ? lengthNow.current : engine.current?.length() || lengthNow.current)
 
+  const partyFurthest = useRef(0)
   /** Saves where it got to ([keepalive]: as the page goes away). */
   function save(finished = false, keepalive = false) {
     const ses = session.current
+    // (A party never moves this profile's saved place back: joining one at 0:20 keeps 1:40.)
+    const p = pp.current
+    if (p && p.film.inParty && !finished) {
+      const at = position()
+      if (at < Math.max(p.resumeAt(), partyFurthest.current)) return
+      partyFurthest.current = Math.max(partyFurthest.current, at)
+    }
     const part = progress.next(ses, position(), duration(), finished)
     if (!part) return
     api.call('/launcher/progress', { body: body(part), keepalive }).then(
@@ -249,7 +330,10 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
    * (skipped mid-way: it keeps its place). */
   function playNext(finished = true) {
     const p = now.current.view.play
-    if (!p?.next || closed.current) return
+    // (In a party the host picks what's next, for everyone.)
+    if (!p?.next || closed.current || partyOn()) return
+    // (The language heard kept as the show's, however early, and sent with this save: session.ts.)
+    session.current.leavingForNext()
     save(finished)
     const ses = session.current
     const handed = ses.carry()
@@ -261,6 +345,18 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
 
   function openEpisode(c: Card) {
     if (closed.current) return
+    // (The host in a party: the party moves to it; everyone checks and starts it from the room. This player
+    // lets go of the party first: it must not start or take back the old episode.)
+    if (partyOn() && fp!.host && partyMod) {
+      save()
+      movedOn.current = true
+      const title: Record<string, unknown> = { kind: 'vod', id: c.id, type: 'series', name }
+      const ep = [c.episode, c.name].filter(Boolean).join('  ·  ')
+      if (ep) title.episode = ep
+      if (art) title.art = art
+      partyMod.moveTo(title)
+      return toRoom()
+    }
     save()
     const ses = session.current
     const handed = ses.carry()
@@ -294,6 +390,10 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       error: (why, o) => on.current.error(why, o),
       tracks: () => { clearTimeout(timers.tracks); timers.tracks = setTimeout(() => on.current.tracks(), TRACKS_SETTLE_MS) },
       cue: text => { if (attempt.current >= 0) setCue(text) },
+      firstPicture: () => on.current.firstPicture(),
+      played: () => on.current.played(),
+      rate: r => on.current.rate(r),
+      sought: (from, to) => on.current.sought(from, to),
     }
     createEngine(box.current!, events).then(e => {
       if (gone) return e.destroy()
@@ -311,7 +411,8 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     const unregister = setPlaying({
       pause: () => {
         const e = engine.current
-        if (!e || e.isPaused() || !session.current.isStarted()) return false
+        // (In a party a question doesn't pause the film: the party plays on.)
+        if (!e || e.isPaused() || !session.current.isStarted() || partyOn()) return false
         e.pause()
         return true
       },
@@ -337,7 +438,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     const e = engine.current
     if (!engineOn || !e || closed.current) return
     const o = session.current.view.open
-    if (!o) { attempt.current = -1; e.stop(); return }
+    if (!o) { attempt.current = -1; e.stop(); syncPlayIcon(); return }
     if (o.attempt === attempt.current) return
     attempt.current = o.attempt
     ytReal.current = false
@@ -354,15 +455,26 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     switchMark.clear()
     setWaiting(false)
     setCue(null)
-    const st = session.current.stream(o.index)
-    e.open(o.url, o.at, hlsJs(st), o.youtube)
+    // (The file being opened now, by the session: a merge since the open was asked may have moved it in the list.)
+    const st = session.current.stream()
+    // (In a party: held on its first picture at the party's spot, hands off till then; its copy for the room.)
+    const party = partyOn()
+    if (party) {
+      fp!.opening()
+      fp!.copy = pp.current!.copyOf(st, 0, tvHost.tracksSwitchable(st))
+    }
+    e.open(o.url, o.at, hlsJs(st), o.youtube, undefined, party ? { hold: () => fp!.openAt() ?? o.at, near: ms => fp!.opensNear(ms) } : undefined)
     // (Its time to start counts from now: the engine is really opening it.)
     session.current.begin(o.attempt)
+    // (A file being opened isn't playing: ▶ until it is.)
+    syncPlayIcon()
   }, [engineOn, openAttempt])
 
   // The play is over: said on the next screen, and the player closes.
   useEffect(() => {
     if (!view.ended) return
+    // (Every source failed: the others see it isn't playable here.)
+    if (partyOn()) fp!.copy = 'none'
     later(view.ended)
     leave()
   }, [view.ended])
@@ -380,25 +492,53 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
 
   on.current = {
     playing() {
+      // (Every start, pause, end and failure, a file's ignored below too: the button follows the player.)
+      syncPlayIcon()
       if (attempt.current < 0) return
-      setPaused(false)
       setWaiting(false)
       scheduleHide()
+      if (partyOn() && session.current.isStarted()) fp!.playing()
     },
+    firstPicture() {
+      const att = attempt.current, e = engine.current
+      if (att < 0 || !e) return
+      setWaiting(false)
+      // (The party over while it opened: it plays as any file does.)
+      if (!partyOn()) { e.play(); return }
+      // (Its start, at the party's spot: no "Resumed at"; its own place isn't the party's.)
+      session.current.startedPlaying(att, -1)
+      if (lengthNow.current) fp!.copy = pp.current!.copyOf(session.current.stream(), lengthNow.current, tvHost.tracksSwitchable(session.current.stream()))
+      syncPlayIcon()
+      fp!.firstPicture()
+      timers.subs.forEach(clearTimeout)
+      timers.subs = [setTimeout(() => on.current.pickSubs(false), SUBS_AFTER_MS), setTimeout(() => on.current.pickSubs(true), SUBS_ANYWAY_MS)]
+    },
+    played() { if (partyOn() && session.current.isStarted()) fp!.played() },
+    rate(r: number) { if (partyOn()) fp!.rateChanged(r) },
+    sought(from: number, to: number) { if (partyOn()) fp!.sought(from, to) },
     started() {
       const att = attempt.current, e = engine.current
       if (att < 0 || !e) return
       // (YouTube: an ad plays first, with the ad's length. Started once the video's own length shows.)
       if (session.current.view.open?.youtube && !ytReal.current) { ytStartWaits.current = true; return }
       session.current.startedPlaying(att, e.time())
+      // (Started: the player's "playing" came before the first picture, while it didn't count yet.)
+      syncPlayIcon()
       // Subtitles once the file's own are listed (big files take a while).
       timers.subs.forEach(clearTimeout)
       timers.subs = [setTimeout(() => on.current.pickSubs(false), SUBS_AFTER_MS), setTimeout(() => on.current.pickSubs(true), SUBS_ANYWAY_MS)]
     },
     paused() {
+      syncPlayIcon()
       if (attempt.current < 0 || !session.current.isStarted()) return
-      setPaused(true)
       setWaiting(false)
+      // (In a party: whose pause it was, the film player decides; the controls aren't brought up by it.)
+      if (partyOn()) {
+        const e = engine.current
+        fp!.paused(!!e && e.length() > 0 && e.length() - e.time() < 500)
+        if (!saidBye.current) save()
+        return
+      }
       if (!saidBye.current) save()
       setControls(true)
     },
@@ -416,8 +556,9 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       // (Switching tracks, it may play on from where it was for a moment: where it got to stays.)
       if (switchMark.time(ses, ms / 1000)) ses.time(att, ms)
       if (scrubTarget.current == null) setTime(ms)
-      // (Only once it plays: an ad's or an opening file's time isn't the film's end.)
-      if (playingNow()) checkUpNext(ms)
+      // (Only once it plays: an ad's or an opening file's time isn't the film's end. In a party nothing
+      // comes next by itself: the host picks what's next.)
+      if (playingNow() && !partyOn()) checkUpNext(ms)
     },
     length(ms: number) {
       if (attempt.current < 0) return
@@ -454,12 +595,15 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       lengthNow.current = ms
     },
     ended() {
+      syncPlayIcon()
       const att = attempt.current
       if (att < 0) return
       const ses = session.current
       // (Where it got to before the end, against its length: a dropped stream "ends" early.)
       if (!ses.ended(att, ses.resumeFrom(), duration())) return
-      if (now.current.view.play?.next && !upNextDismissed.current) return playNext(true)
+      // (In a party nothing more is followed: the host picks what's next.)
+      if (partyOn()) fp!.ended()
+      else if (now.current.view.play?.next && !upNextDismissed.current) return playNext(true)
       save(true)
       saidBye.current = true
       // The rating card is up, unanswered: it stays its full time on the last picture, and the player
@@ -474,14 +618,64 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       leave()
     },
     error(why: string, o?: { retry?: boolean }) {
+      syncPlayIcon()
       if (attempt.current < 0) return
       // (YouTube's "not available" plays on no retry: the defaults otherwise, as the Android TV's.)
       session.current.error(attempt.current, why, o?.retry === false ? { retry: false } : {})
+      // (A failed file may still read as not paused: once the session has dealt with it, looked at again.)
+      syncPlayIcon()
     },
     tracks() { readTracks() },
     leave() { leave() },
     pickSubs(force: boolean) { pickSubs(force) },
+    syncPlayIcon() { syncPlayIcon() },
   }
+
+  // ---------- The film in a watch party ----------
+
+  /** The title playing, as the party names it. */
+  const partyTitle = () => {
+    const t: Record<string, unknown> = { kind: 'vod', id, type, name }
+    if (episode) t.episode = episode
+    if (art) t.art = art
+    return t
+  }
+  port.current = {
+    timeMs: () => engine.current?.time() ?? 0,
+    lengthMs: () => engine.current?.length() ?? 0,
+    isPlaying: () => !!engine.current && !engine.current.isPaused(),
+    buffering: () => engine.current?.isBuffering() ?? false,
+    play: () => { engine.current?.play() },
+    pause: () => { engine.current?.pause() },
+    seekTo: ms => { switchMark.clear(); engine.current?.seek(ms) },
+    setRate: r => engine.current?.setRate(r),
+    // (YouTube's player has no speeds close to 1: the party lines it up by jumps only.)
+    canRate: () => engine.current?.canRate() ?? true,
+    setMuted: m => engine.current?.setMuted(m),
+    note: t => pp.current?.say(t),
+    title: partyTitle,
+    otherTitle: () => toRoom(),
+  }
+  /** Back to the party's room (brought back, this player closed): the host moved the party on, or took its
+   * start back. */
+  const leftForRoom = useRef(false)
+  const toRoom = () => {
+    // (Once: two calls before the screen changes (a burst of party news) must not close two screens.)
+    if (leftForRoom.current || closed.current) return
+    leftForRoom.current = true
+    if (!saidBye.current) save()
+    stop()
+    openParty(nav, true)
+  }
+  // The party's film on screen: it follows the party; closed, it lets go (a host's start not begun yet is
+  // taken back, unless the host moved the party to another episode).
+  const movedOn = useRef(false)
+  useEffect(() => {
+    const p = pp.current
+    if (!p) return
+    p.mount()
+    return () => p.unmount(!movedOn.current)
+  }, [])
 
   // ---------- Audio: the file's own tracks ----------
 
@@ -597,6 +791,37 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       ?? [session.current.subsWant(), prefs.subtitles()].find(x => x !== OFF) ?? 'eng'
     session.current.pickSubtitles(code)
   }
+
+  // (Subtitles that came late, add-ons still answering: picked as they would have been, when no online ones
+  // show and they're not off.)
+  const subsCount = play?.subtitles.length ?? 0
+  useEffect(() => {
+    const ses = session.current
+    if (!subsCount || online || !ses.isStarted() || ses.subsWant() === OFF) return
+    perFile.current.subsPicked = false
+    pickSubs(false)
+  }, [subsCount])
+
+  // What a switch to a better version (one that came late) looks at: whether the film plays, and whether a
+  // panel, Up next, a card or a jump is under way. Switched, the subtitles' timing starts afresh.
+  useEffect(() => {
+    s.setPage({
+      moment: () => {
+        const n = now.current
+        return { playing: port.current.isPlaying(), busy: !!n.panel || n.upNext != null || n.rating || n.earlyExit || scrubTarget.current != null,
+          timeMs: port.current.timeMs(), lengthMs: port.current.lengthMs() }
+      },
+      switched: () => setDelay(0),
+    })
+  }, [s])
+
+  // (While the controls are up, the round button is checked against the player once a second: a change no
+  // event told of.)
+  useEffect(() => {
+    if (!controls) return
+    const t = setInterval(() => on.current.syncPlayIcon(), ICON_CHECK_MS)
+    return () => clearInterval(t)
+  }, [controls])
 
   // ---------- Saving every 30 s; the app put away ----------
 
@@ -735,7 +960,8 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     return len > 0 && !now.current.view.play?.asked?.includes('early_exit') && t >= EARLY_EXIT_AFTER_MS && t < len * EARLY_EXIT_BEFORE
   }
   function askOnLeaving() {
-    engine.current?.pause()
+    // (In a party the film isn't paused under the question: that would be a pause for everyone.)
+    if (!partyOn()) engine.current?.pause()
     setEarlyExit(true)
     clearTimeout(timers.exit)
     timers.exit = setTimeout(() => exitWith(), EXIT_CARD_MS)
@@ -744,7 +970,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
    * closes once it's answered or put away. */
   const shouldRateOnLeaving = () => { const len = duration(); return len > 0 && (engine.current?.time() ?? 0) >= len * RATE_ON_LEAVING_FROM && canAskRating() }
   function rateOnLeaving() {
-    engine.current?.pause()
+    if (!partyOn()) engine.current?.pause()
     closeAfterRating.current = true
     askRating()
   }
@@ -753,13 +979,30 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
 
   const timeline = useRef<HTMLDivElement>(null)
   const playButton = useRef<HTMLButtonElement>(null)
+  /** The party's strip on the title line, while in a party. */
+  const strip = () => box.current?.parentElement?.querySelector<HTMLElement>('.pf-strip') ?? null
+  const [partyPanel, setPartyPanel] = useState(false)
+  const partyPanelOpen = useRef(false)
+  partyPanelOpen.current = partyPanel
+  function openPartyPanel() {
+    if (!partyOn()) return
+    setPartyPanel(true)
+    clearTimeout(timers.hide)
+  }
+  function closePartyPanel() {
+    setPartyPanel(false)
+    if (now.current.controls) setTimeout(() => focusEl(strip() ?? timeline.current), 0)
+    scheduleHide()
+  }
+  // (The party over: its panel goes.)
+  useEffect(() => { if (!inParty && partyPanel) setPartyPanel(false) }, [inParty])
   const chips = useRef<HTMLDivElement>(null)
   const chip = (which: string) => chips.current?.querySelector<HTMLElement>(`[data-chip="${which}"]`)
 
   function scheduleHide() {
     clearTimeout(timers.hide)
     const e = engine.current
-    if (e && !e.isPaused() && !now.current.panel) timers.hide = setTimeout(() => setControls(false), HIDE_AFTER_MS)
+    if (e && !e.isPaused() && !now.current.panel && !partyPanelOpen.current) timers.hide = setTimeout(() => setControls(false), HIDE_AFTER_MS)
   }
 
   /** The controls shown or hidden: shown, focus on the timeline (unless a panel is open); never over the
@@ -768,6 +1011,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     clearTimeout(timers.hide)
     if (show && now.current.view.loading) return
     if (show === now.current.controls) return
+    if (show) syncPlayIcon()
     setControlsState(show)
     now.current.controls = show
     if (!show || !now.current.panel) focusTimeline()
@@ -779,19 +1023,43 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     setTimeout(() => { if (!isAsking()) focusEl(timeline.current) }, 0)
   }
 
+  /** Whether the film is moving: a file handed to the player, started, not paused. */
+  function playingNowForButton() {
+    const e = engine.current
+    return moving({ started: playingNow(), paused: e ? e.isPaused() : null })
+  }
+  /** The round button set from the player (unless a press is settling). */
+  function syncPlayIcon() {
+    if (closed.current) return
+    button.sync(playingNowForButton())
+  }
+
   function togglePause() {
     const e = engine.current
     if (!e) return
-    if (e.isPaused()) { e.play(); setPaused(false); scheduleHide() }
-    else { e.pause(); setPaused(true); session.current.note('Paused') }
+    // In a party: the host's goes to everyone; a member's is for them alone (the film player decides).
+    if (partyOn()) { fp!.intent({ kind: 'toggle' }); setControls(true); return }
+    // (Nothing to play or pause while a file is being looked up, waited for or opened: a play() then would
+    // start the stopped one again behind the loading screen.)
+    if (!mayToggle({ started: playingNow(), loading: now.current.view.loading })) return
+    const playing = button.playingForKeys(!e.isPaused())
+    button.pressed()
+    // (Once the press has settled, the button is set from the player again.)
+    clearTimeout(timers.settled)
+    timers.settled = setTimeout(() => syncPlayIcon(), TOGGLE_SETTLE_MS + 50)
+    if (playing) { e.pause(); button.set(false); session.current.note('Paused') }
+    else { e.play(); button.set(true); scheduleHide() }
     setControls(true)
   }
 
   /** ⏯ toggles; ▶ only plays and ❚❚ only pauses (a remote with both). */
   function mediaKey(key: 'playpause' | 'play' | 'pause') {
-    const stopped = engine.current?.isPaused()
-    if (stopped == null) return
-    if (key === 'playpause' || (key === 'play') === stopped) togglePause()
+    // (In a party ▶ and ❚❚ say what's wanted: the party's state, not this TV's, decides.)
+    if (partyOn()) { fp!.intent({ kind: key === 'play' ? 'play' : key === 'pause' ? 'pause' : 'toggle' }); setControls(true); return }
+    const e = engine.current
+    if (!e) return
+    const playing = button.playingForKeys(!e.isPaused())
+    if (key === 'playpause' || (key === 'play') === !playing) togglePause()
   }
 
   // Scrubbing: steps add up, faster the longer the key is held; the seek happens once the keys stop.
@@ -806,8 +1074,8 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     r.dir = dir
     const step = r.n > 24 ? 60_000 : r.n > 8 ? 30_000 : SEEK_MS
     const target = (scrubTarget.current ?? e.time()) + dir * step
-    // Skipping forward past the end of an episode goes straight to the next one.
-    if (dir > 0 && target >= len - 2_000 && now.current.view.play?.next) {
+    // Skipping forward past the end of an episode goes straight to the next one (not in a party).
+    if (dir > 0 && target >= len - 2_000 && now.current.view.play?.next && !partyOn()) {
       clearTimeout(timers.scrub)
       scrubTarget.current = null
       setScrubTo(null)
@@ -818,9 +1086,13 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     setScrubTo(to)
     setControls(true)
     clearTimeout(timers.scrub)
+    // (In a party the jump is the party's: the host's moves everyone, a member may only go back. The film
+    // player sends it once the keys stop, and makes it.)
+    if (partyOn()) fp!.intent({ kind: 'seekTo', ms: to })
     timers.scrub = setTimeout(() => {
       scrubTarget.current = null
       setScrubTo(null)
+      if (partyOn()) return
       switchMark.clear()
       engine.current?.seek(to)
     }, SCRUB_SETTLE_MS)
@@ -862,6 +1134,9 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     const e = engine.current, ses = session.current
     if (!e || !play) return []
     if (which === 'audio') {
+      // (A party: everyone hears the language picked in its room. Changing it means a new party.)
+      const partyLang = partyOn() && fp!.copy !== 'language' ? pp.current!.language() : null
+      if (partyLang) return [{ key: 'party', label: languageName(partyLang), detail: 'Same for everyone in the party', chosen: true, run: () => closePanel() }]
       // One list of languages, as Netflix's: this file's switch in it; one only another version has
       // switches to that version (findVersion). Which file it is never shows.
       const { here, elsewhere } = ses.audioChoices()
@@ -989,6 +1264,7 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
           if (!ended.current) closeAfterRating.current = false
           e.play()
         } else e.pause()
+        syncPlayIcon()
       }
       return true
     }
@@ -1008,6 +1284,12 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     if (key === 'ff') { scrub(1, ev); return true }
     if (key === 'rw') { scrub(-1, ev); return true }
     if (key === 'stop' || key === 'next' || key === 'prev') return true
+    // The party's panel: Back closes it (focus back on the strip); the arrows move in it.
+    if (partyPanel) {
+      clearTimeout(timers.hide)
+      if (key === 'back') { closePartyPanel(); return true }
+      return
+    }
     // 8. A panel: Back closes it; any other key is the panel's (Left/Right on Timing move the subtitles).
     if (n.panel) {
       clearTimeout(timers.hide)
@@ -1039,13 +1321,20 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
       if (key === 'left') { scrub(-1, ev); return true }
       if (key === 'right') { scrub(1, ev); return true }
       if (key === 'ok') { togglePause(); return true }
-      if (key === 'up') return true
+      // (Up: the party's strip on the title line, when there's one.)
+      if (key === 'up') { if (inParty) focusEl(strip()); return true }
       if (key === 'down') { focusEl(chip('subtitles')); return true }
     } else if (active === playButton.current) {
       if (key === 'right') { focusEl(timeline.current); return true }
       if (key === 'down') { focusEl(chip('audio')); return true }
       if (key === 'up' || key === 'left') return true
-    } else if (active === chip('audio') && key === 'up') { focusEl(playButton.current); return true }
+    } else if (active === chip('audio') && key === 'up') { focusEl(playButton.current); return true
+    } else if (active && active === strip()) {
+      // (The strip: OK opens the party's panel; Down back to the timeline; nothing beside it.)
+      if (key === 'ok') { openPartyPanel(); return true }
+      if (key === 'down') { focusEl(timeline.current); return true }
+      return true
+    }
   })
 
   // ---------- Drawing ----------
@@ -1069,8 +1358,9 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
     { key: 'quality', text: 'Quality', icon: 'pl_quality' }, { key: 'picture', text: 'Picture', icon: 'pl_picture' },
   ]
   const rightChips: { key: Panel | 'next'; text: string; icon: IconName }[] = [
-    ...(isEpisode ? [{ key: 'episodes' as const, text: 'Episodes', icon: 'pl_episodes' as const }] : []),
-    ...(play?.next ? [{ key: 'next' as const, text: 'Next episode', icon: 'pl_next' as const }] : []),
+    // (In a party: Episodes for the host only (picking one moves the party); no Next episode.)
+    ...(isEpisode && !(inParty && !fp!.host) ? [{ key: 'episodes' as const, text: 'Episodes', icon: 'pl_episodes' as const }] : []),
+    ...(play?.next && !inParty ? [{ key: 'next' as const, text: 'Next episode', icon: 'pl_next' as const }] : []),
   ]
   const chipButton = (c: { key: Panel | 'next'; text: string; icon: IconName }) => (
     <button key={c.key} className="player-chip" data-f="" data-chip={c.key}
@@ -1103,7 +1393,10 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
         <span className="player-shade" />
         <div className="player-controls-body">
           {!!episode?.trim() && <span className="player-eyebrow">{[name, number].filter(Boolean).join('  ·  ')}</span>}
-          <b className="player-title">{episodeName || name}</b>
+          <div className="player-title-line">
+            <b className="player-title">{episodeName || name}</b>
+            {pp.current && partyMod && <partyMod.PartyStrip pp={pp.current} />}
+          </div>
           {st && <span className="player-source-line">{releaseLine(st)}</span>}
           <div className="player-line">
             <button ref={playButton} className="player-play" data-f="" aria-label={paused ? 'Play' : 'Pause'} onClick={togglePause}>
@@ -1173,6 +1466,8 @@ export default function Player({ type, id, name, episode, art, binge = null, sou
 
       {/* Mid-film, waiting for the file, or for audio just switched to: a small spinner. */}
       {!view.loading && (spinner || switching) && <span className="player-spinner" />}
+
+      {pp.current && partyMod && <partyMod.PartyFilm pp={pp.current} panel={partyPanel} closePanel={closePartyPanel} />}
 
       {view.held ? <span className="player-note">{view.held}</span>
         : note && <span key={note.n} className={`player-note${note.out ? ' out' : ''}`}>{note.text}</span>}

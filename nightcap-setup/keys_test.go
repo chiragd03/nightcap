@@ -130,26 +130,22 @@ func TestKeysAndSettings(t *testing.T) {
 	}
 	snap(t, m, "keys-checking", secrets...)
 	m, _ = m.Update(tmdbChecked{key: tmdb, ok: false, why: "TMDB says this key isn't valid."})
-	if v := snap(t, m, "keys-invalid", secrets...); !strings.Contains(v, "isn't valid") || m.(app).keys.stage != 0 {
+	if v := snap(t, m, "keys-invalid", secrets...); !strings.Contains(v, "isn't valid") || m.(app).screen != keysScreenID {
 		t.Error("a key that doesn't work: not said, or gone on")
 	}
-	// A key that works: on to the stream finder, its own question.
+	// A key that works: on to the settings.
 	m, _ = m.Update(tmdbChecked{key: tmdb, ok: true})
-	v = snap(t, m, "keys-aio", secrets...)
-	if m.(app).keys.stage != 1 || !strings.Contains(v, "Include a stream finder?") || !strings.Contains(v, "Recommended") {
-		t.Fatal("a key that works didn't go on to the stream finder")
+	a = m.(app)
+	if a.screen != settingsScreenID || a.plan.keys.tmdb != tmdb || a.plan.keys.ownerKey == "" {
+		t.Fatalf("after Keys: screen %d", a.screen)
 	}
 	// Esc goes back to the key, Enter (it still works) forward again.
 	m = press(m, "esc")
-	if a := m.(app); a.screen != keysScreenID || a.keys.stage != 0 {
+	if a := m.(app); a.screen != keysScreenID {
 		t.Fatal("Esc didn't go back to the key")
 	}
-	m = press(m, "enter")
-	// No stream finder.
-	m = press(m, "down", "enter")
-	a = m.(app)
-	if a.screen != settingsScreenID || a.plan.keys.tmdb != tmdb || a.plan.keys.ownAIO || a.plan.keys.ownerKey == "" {
-		t.Fatalf("after Keys: screen %d, keys %+v", a.screen, a.plan.keys.ownAIO)
+	if m = press(m, "enter"); m.(app).screen != settingsScreenID {
+		t.Fatal("Enter on a key that works didn't go on")
 	}
 	// The name, then the country: one at a time.
 	if v := snap(t, m, "settings", secrets...); !strings.Contains(v, "Name your server") || strings.Contains(v, "Country") {
@@ -172,7 +168,7 @@ func TestKeysAndSettings(t *testing.T) {
 		t.Fatalf("after Settings: screen %d, %+v", a.screen, a.plan.settings)
 	}
 	v = snap(t, m, "review", secrets...)
-	for _, want := range []string{"TMDB key", "works", "(households add their own)", "Home Cinema", "Canada", "America/Toronto", "Address"} {
+	for _, want := range []string{"TMDB key", "works", "from each household's add-ons", "Home Cinema", "Canada", "America/Toronto", "Address"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("the summary doesn't have %q", want)
 		}
@@ -183,7 +179,7 @@ func TestSettingsAnywhere(t *testing.T) {
 	m := toKeysScreen(t, "files", false)
 	m = press(m, "k", "enter")
 	m, _ = m.Update(tmdbChecked{key: "k", ok: true})
-	m = press(m, "enter", "enter", "enter") // the stream finder, the name, the country
+	m = press(m, "enter", "enter") // the name, the country
 	// Files for another machine, for people anywhere: its https:// address, asked.
 	if a := m.(app); a.screen != settingsScreenID || a.settings.stage != settingsAddress {
 		t.Fatal("not asked for the address")
@@ -209,7 +205,7 @@ func TestSettingsCloudRun(t *testing.T) {
 	m := toKeysScreen(t, "cloudrun", false)
 	m = press(m, "k", "enter")
 	m, _ = m.Update(tmdbChecked{key: "k", ok: true})
-	m = press(m, "enter", "enter", "enter") // the stream finder, the name, the country (no address: Google's)
+	m = press(m, "enter", "enter") // the name, the country (no address: Google's)
 	if a := m.(app); a.screen != reviewScreenID || a.plan.settings.address != "" {
 		t.Fatalf("screen %d, address %q", a.screen, a.plan.settings.address)
 	}
@@ -221,7 +217,7 @@ func TestSettingsCloudRun(t *testing.T) {
 	for _, st := range m.(app).reviewD.steps() {
 		titles = append(titles, st.title)
 	}
-	if got := strings.Join(titles, ", "); got != "Checking Google Cloud, Getting the project ready, Turning on Cloud Run, Making the stream finder's database, Writing the files, Sending it to Google, Starting Nightcap, Checking it answers" {
+	if got := strings.Join(titles, ", "); got != "Checking Google Cloud, Getting the project ready, Turning on Cloud Run, Writing the files, Sending it to Google, Starting Nightcap, Checking it answers" {
 		t.Errorf("steps: %s", got)
 	}
 }

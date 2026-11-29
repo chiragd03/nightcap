@@ -5,5 +5,11 @@
     <color name="text">#EEF1F7</color>
     <color name="muted">#8D97AB</color>
     <color name="lamp">#F6B73C</color>
+    <!-- Watch party states: in step, may drift, nothing, getting ready, waiting. -->
+    <color name="party_ok">#7EDFA3</color>
+    <color name="party_bad">#FF8A80</color>
+    <color name="party_info">#8EC8FF</color>
+    <color name="party_wait">#B8EEF1F7</color>
+    <color name="party_soft">#B4BCCB</color>
     <color name="scrim">#CC090D16</color>
 </resources>

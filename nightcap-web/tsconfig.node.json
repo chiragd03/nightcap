@@ -19,5 +19,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["vite.config.ts", "vite.tv.config.ts", "privateHandler.ts", "appWorker.ts"]
+  "include": ["vite.config.ts", "vite.tv.config.ts", "extensionsDev.ts", "appWorker.ts"]
 }

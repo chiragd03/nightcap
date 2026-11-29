@@ -10,6 +10,7 @@ import { errorWords, WORDS } from '../errors'
 import { homeKey, keep, readKept } from '../kept'
 import type { Feed, Item, Row } from '../types'
 import './Home.css'
+import { holds } from '../homeHold'
 
 const RETRY_MS = 5000
 // As on the TV: a first Home whose setting up failed is asked again after 30 s, doubling up to 5 min.
@@ -87,11 +88,11 @@ export default function Home({ page }: { page?: api.PageKind }) {
   // asked for, and the new Home replaces it in place: rows keep where they're scrolled to, and
   // while the pointer is in them the change waits until it leaves, so nothing moves under it.
   const browsing = useRef(false)
-  const waiting = useRef<{ feed: Feed; profile: string | null } | undefined>(undefined)
+  const waiting = useRef<{ feed: Feed; profile: string | null; asItComes?: boolean } | undefined>(undefined)
   // (A first Home still being set up is replaced at once, pointer or not: it's only a placeholder.)
   const building = useRef(!!lastFeed(which)?.building)
   const applyWaiting = () => {
-    if (!waiting.current || (browsing.current && !building.current)) return
+    if (!waiting.current || holds({ browsing: browsing.current, building: building.current, asItComes: !!waiting.current.asItComes })) return
     const { feed: f, profile } = waiting.current
     waiting.current = undefined
     if (profile !== api.profile.get()) return
@@ -99,11 +100,13 @@ export default function Home({ page }: { page?: api.PageKind }) {
     building.current = !!f.building
     setFeed(f, profile)
   }
-  const fresh = (f: Feed, profile: string | null) => {
+  const fresh = (f: Feed, profile: string | null, asItComes = false) => {
     // (An answer that isn't a Home leaves the one shown.)
     if (!Array.isArray(f?.rows)) return
-    waiting.current = { feed: f, profile }; applyWaiting()
+    waiting.current = { feed: f, profile, asItComes }; applyWaiting()
   }
+  /** The next refresh is the one asked for as Home opened with its saved copy out of date: shown as it comes. */
+  const asItComes = useRef(false)
   const refreshing = useRef(false)
   const setupRetryMs = useRef(SETUP_RETRY_FIRST_MS)
   const setupRetry = useRef<(() => void) | undefined>(undefined)
@@ -119,10 +122,12 @@ export default function Home({ page }: { page?: api.PageKind }) {
     setupRetry.current?.()
     const profile = api.profile.get()
     const since = changes.current
+    const now = asItComes.current
+    asItComes.current = false
     ;(page ? api.refreshPage(page) : api.refreshHome()).then(f => {
       setupRetryMs.current = SETUP_RETRY_FIRST_MS
       if (since !== changes.current) return
-      fresh(f, profile)
+      fresh(f, profile, now)
     }, () => {
       // (A first Home with nothing else to show: asked again, less often each time, rather than left
       // setting up; only while the page is in view.)
@@ -145,7 +150,7 @@ export default function Home({ page }: { page?: api.PageKind }) {
       if (since !== changes.current) { refresh(); return }
       building.current = !!f.building
       setFeed(f, profile); setError(undefined)
-      if (f.stale || f.building) refresh()
+      if (f.stale || f.building) { asItComes.current = true; refresh() }
     }, e => { if (profile === api.profile.get()) { setError(errorWords(e)); setFailures(n => n + 1) } })
   }, [refresh])
   useEffect(() => { reload() }, [reload])

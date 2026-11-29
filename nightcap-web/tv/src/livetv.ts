@@ -4,6 +4,7 @@
 
 import type { LiveBrowse, LiveCard, LivePage, LivePlay } from '../../src/api'
 import * as api from './api'
+import { setTicketSource } from '../../src/livetvHandler'
 import * as store from './store'
 
 export type { LiveBrowse, LiveCard, LivePage, LivePlay }
@@ -15,10 +16,46 @@ export function browse(q: { kind?: string; row?: string; q?: string; offset?: nu
   return api.call<LiveBrowse>(`/livetv/browse.json?${params}`)
 }
 
-export const play = (channel: string) => api.call<LivePlay>(`/livetv/play/${encodeURIComponent(channel)}.json`, { timeout: api.TIMEOUT.slow })
-  // (In development its links go through the dev server too, as the web app's: the server names its
-  // own address, which isn't this page's. On a TV the server serves the app, so they're the same.)
-  .then(p => (import.meta.env.DEV ? { ...p, streams: p.streams.map(x => ({ ...x, url: x.url.replace(/^https?:\/\/[^/]+(?=\/s\/)/, '') })) } : p))
+/** The channel isn't on any more: it ended, or a list read again changed it (the play's 404). */
+export class Gone extends Error {}
+/** Live TV not ready (503), by the answer's "reason": its extension still loading as the server starts
+ * ("starting", or none), asked again when the server's Retry-After says (a minute if it didn't); not loaded
+ * until the server restarts ("not_loaded": [said], the server's words, shown as plain text) or this channel
+ * not openable now ("cannot_open"), asked again every minute. Not a channel failing: never reported or hidden. */
+export class Starting extends Error {
+  reason: 'starting' | 'not_loaded' | 'cannot_open'
+  retryAfterMs: number
+  said?: string
+  constructor(retryAfterMs?: number, reason?: string, said?: string) {
+    super('Live TV is starting up')
+    this.reason = reason === 'not_loaded' || reason === 'cannot_open' ? reason : 'starting'
+    this.retryAfterMs = this.reason === 'starting' ? retryAfterMs ?? 60_000 : 60_000
+    if (this.reason === 'not_loaded' && said && said.trim()) this.said = said.trim()
+  }
+}
+
+/** What the player says for each (not_loaded's title: the server's words, as plain text). */
+export function notReadyWords(e: Starting): { eyebrow: string; title: string; sub: string } {
+  if (e.reason === 'cannot_open') return { eyebrow: "Can't open", title: "This channel can't be opened now.", sub: 'Trying again in a minute.' }
+  if (e.reason === 'not_loaded') return { eyebrow: 'Not available', title: e.said ?? "Live TV can't be loaded on this server now.", sub: 'Trying again in a minute.' }
+  return { eyebrow: 'Starting up', title: 'Live TV is starting up', sub: 'Try again in a minute.' }
+}
+
+// (The extension file's ticket, asked with this TV's key: livetvHandler.ts. Never logged.)
+setTicketSource(() => api.call<{ ticket: string }>('/extensions/ticket.json')
+  .catch(e => Promise.reject(e instanceof api.ServerError && e.status === 503 ? Object.assign(e, { retryAfterMs: e.retryAfterMs ?? 60_000 }) : e)))
+
+/** A channel's streams. A play may wait up to 15 s as the server reads an overdue list again (the slow
+ * timeout allows it); [preview]: the page's muted preview, which the server doesn't wait for. Gone: 404. */
+export const play = (channel: string, o: { preview?: boolean } = {}) =>
+  api.call<LivePlay>(`/livetv/play/${encodeURIComponent(channel)}.json${o.preview ? '?preview=true' : ''}`, { timeout: api.TIMEOUT.slow })
+    .catch(e => Promise.reject(e instanceof api.ServerError && e.status === 404 ? new Gone() : e instanceof api.ServerError && e.status === 503 ? new Starting(e.retryAfterMs, e.reason, e.message) : e))
+    // (In development its links go through the dev server too, as the web app's: the server names its
+    // own address, which isn't this page's. On a TV the server serves the app, so they're the same.)
+    .then(p => (import.meta.env.DEV ? { ...p, streams: p.streams.map(x => ({ ...x, url: x.url.replace(/^https?:\/\/[^/]+(?=\/s\/)/, '') })) } : p))
+
+/** Whether a second answer gives the same addresses as the first (they won't play now either). */
+export const sameStreams = (a: { url: string }[], b: { url: string }[]) => a.length === b.length && a.every((x, i) => x.url === b[i].url)
 
 export const favourite = (channel: string, on: boolean) => api.post('/livetv/favourite', { channel, on })
 export const watching = (channel: string, seconds: number) => api.send('/livetv/watching', { channel, seconds })

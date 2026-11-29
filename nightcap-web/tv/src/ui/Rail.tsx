@@ -3,16 +3,18 @@ import { focus, focusFirst } from '../focus'
 import type { IconName } from '../icons'
 import { useKeys } from '../nav'
 import * as profiles from '../profiles'
+import { usePartyEntry } from '../party/lite'
 import Icon from './Icon'
 import './Rail.css'
 
 // The side panel, on Home, Search and title pages: who's
-// watching, then Search, Home, its Shows and Movies pages, Live TV and Settings. Closed it's invisible and can't take focus; Left on a
+// watching, then Search, Home, its Shows and Movies pages, Live TV, the watch party ("Join party", or
+// "Party · N" while in one: only where a party relay is known, Nav.kt:19-49) and Settings. Closed it's invisible and can't take focus; Left on a
 // row's first card opens it (focus on this page's entry); Right or Back closes it, back to where
 // focus was. Up and Down stay inside it. (The Android TV's Apps entry lists the TV's other apps,
 // which Samsung and LG don't let an app do: it's left out.)
 
-export type Entry = 'profile' | 'search' | 'home' | 'shows' | 'movies' | 'live' | 'settings'
+export type Entry = 'profile' | 'search' | 'home' | 'shows' | 'movies' | 'live' | 'party' | 'settings'
 
 /** Home's page an entry is (Home, Shows, Movies), if it's one: from another screen, nav.popToRoot(it). */
 export const homePage = (e: Entry) => (e === 'home' ? 'home' : e === 'shows' ? 'tv' : e === 'movies' ? 'movie' : null)
@@ -37,6 +39,7 @@ export default function Rail({ open, page, onClose, onPick }: {
   // What had focus before the panel opened, to go back to.
   const before = useRef<HTMLElement | null>(null)
   const me = open ? profiles.current() : undefined
+  const party = usePartyEntry()
   const a = me && profiles.avatar(me)
 
   useEffect(() => {
@@ -69,11 +72,17 @@ export default function Rail({ open, page, onClose, onPick }: {
             <span className="rail-who"><b>{me.name}</b><small>Switch profile</small></span>
           </button>
         )}
-        {ENTRIES.map(e => (
+        {ENTRIES.map(e => [
           <button key={e.key} className="rail-item" data-f="" data-entry={e.key} onClick={() => onPick(e.key)}>
             <Icon name={e.icon} size={22} /><span>{e.label}</span>
-          </button>
-        ))}
+          </button>,
+          // (After Live TV.)
+          e.key === 'live' && (party.show || page === 'party') && (
+            <button key="party" className="rail-item" data-f="" data-entry="party" onClick={() => onPick('party')}>
+              <Icon name="nav_party" size={22} /><span>{party.label}</span>
+            </button>
+          ),
+        ])}
       </div>
     </div>
   )

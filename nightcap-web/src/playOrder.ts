@@ -95,6 +95,24 @@ export function level(file: File, language: string, original: string | null | un
 export const speaks = (file: File, language: string | null | undefined, original: string | null | undefined) =>
   language == null || level(file, language, original) < 3
 
+/** A service's files that couldn't be read (no CORS headers) this many times: its files count for their
+ * first track only. */
+export const UNREADABLE_LIMIT = 2
+
+/** Whether the player can switch among a file's own tracks: it can at all ([switchable]), and its service's
+ * files could be read ([unreadable]: how many of them couldn't, this play). */
+export const tracksPlayable = (s: { service?: string | null }, switchable: boolean, unreadable: number) =>
+  switchable && !(s.service && unreadable >= UNREADABLE_LIMIT)
+
+/** A file's languages as the player can play them: every track when it can switch among them, else the
+ * first (a browser's own player plays the first). From its header when read, else its name. One rule for
+ * the player's order and a watch party's check. */
+export function playableLanguages(s: { fileAudio?: string[] | null; languages?: string[] | null; service?: string | null },
+  switchable: boolean, unreadable = 0): string[] {
+  const all = s.fileAudio && s.fileAudio.length ? s.fileAudio : s.languages || []
+  return tracksPlayable(s, switchable, unreadable) ? all : all.slice(0, 1)
+}
+
 /** Whether file may be tried at all this play. */
 export const usable = (file: File, tried: Set<string>, allowed: Set<string> = new Set()) =>
   openable(file) && !file.suspect && !file.skipped && !tried.has(file.key) && (!file.notDownloaded || allowed.has(file.key))

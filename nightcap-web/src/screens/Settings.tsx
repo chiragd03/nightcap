@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import * as api from '../api'
 import { AVATARS, avatarOf, avatarSrc } from '../avatars'
 import AdminPin from '../components/AdminPin'
@@ -9,8 +9,10 @@ import { AddRow, Back, Detail, Mark, Pill, Row, type Status } from '../component
 import Menu, { type Action } from '../components/Menu'
 import { useNotice } from '../components/Notice'
 import Problem from '../components/Problem'
-import { errorWords, isOffline, WORDS } from '../errors'
+import { ApiError, errorWords, isOffline, WORDS } from '../errors'
 import { forgetKept } from '../kept'
+import { relayRefusal } from '../partyRelays'
+import { refreshParty } from '../party/lite'
 import { keyLooksRight, priceFields, readPrice, removeBody, saveBody, testBody } from '../aiForm'
 import { QUALITIES, ROW_NATIVE, SAMPLE } from '../languages'
 import { useSession } from '../session'
@@ -27,7 +29,7 @@ import WithLimits from '../components/WithLimits'
 // The admin also has a Household view: profiles, place and time, AI, sources and keys, devices,
 // and invites (one device each; the server owner makes them too: see Owner).
 
-type PanelId = 'audio' | 'subtitles' | 'quality' | 'rows' | 'top10'
+type PanelId = 'audio' | 'subtitles' | 'quality' | 'rows' | 'top10' | 'party'
   | 'profiles' | 'place' | 'ai' | 'sources' | 'devices' | 'invites' | 'livetv'
 
 const HOUSEHOLD: PanelId[] = ['profiles', 'place', 'ai', 'sources', 'devices', 'invites', 'livetv']
@@ -41,7 +43,6 @@ function SettingsScreen() {
   const lim = useLimitsReady()
   const session = useSession()
   const location = useLocation()
-  const navigate = useNavigate()
   // A panel can be linked to: /settings/profiles (Who's watching's Add and Manage), /settings#sources.
   const linked = (location.pathname.endsWith('/profiles') ? 'profiles' : location.hash.slice(1)) as PanelId
   const start = linked in TITLES ? linked : null
@@ -52,6 +53,20 @@ function SettingsScreen() {
   const [editing, setEditing] = useState(false)
   const [confirm, setConfirm] = useState<{ title: string; subtitle?: string; actions: Action[] }>()
   const [notice, notify] = useNotice()
+  // The household's party relays (Watch party): undefined while asked, null when this server has no
+  // watch parties (its answer 404).
+  const [relays, setRelays] = useState<api.PartyRelays | null>()
+  const [relaysFailed, setRelaysFailed] = useState(false)
+  // (Asked again each time the panel opens: another device may have changed them, and a save sends the
+  // whole list.)
+  const loadRelays = useCallback(() => api.partyRelays().then(r => { setRelays(r); setRelaysFailed(false) }, e => {
+    if (e instanceof ApiError && e.status === 404) setRelays(null)
+    else setRelaysFailed(true)
+  }), [])
+  useEffect(() => { loadRelays() }, [loadRelays])
+  useEffect(() => { if (panel === 'party') loadRelays() }, [panel, loadRelays])
+  // (Saved: the party settings are asked again, so Join party and its code lookups use the new list at once.)
+  const relaysSaved = (r: api.PartyRelays, done?: string) => { setRelays(r); refreshParty(); if (done) notify(done) }
 
   const reload = useCallback(() => api.profilePage().then(p => { setPage(p); setError(undefined) }, setError), [])
   useEffect(() => { reload() }, [reload])
@@ -61,7 +76,7 @@ function SettingsScreen() {
   const isAdmin = !!page?.isAdmin
   // The Household pages need admin unlocked with the PIN on this device (the server checks it on
   // every admin action); the status says whether there's a PIN yet and whether this tab is unlocked.
-  const [adminState, setAdminState] = useState<{ pinSet: boolean; unlocked: boolean }>()
+  const [adminState, setAdminState] = useState<api.AdminStatus>()
   const checkAdmin = useCallback(() => {
     if (isAdmin) api.adminStatus().then(setAdminState, () => setAdminState({ pinSet: true, unlocked: false }))
   }, [isAdmin])
@@ -88,7 +103,9 @@ function SettingsScreen() {
   // The Devices panel follows what's playing: its list is asked for again every 20 seconds while open.
   useEffect(() => {
     if (panel !== 'devices' || !isAdmin || !unlocked) return
-    const t = setInterval(() => api.devicesActivity().then(r => setHouse(h => ({ ...h, devices: r.devices, activityUnavailable: r.activityUnavailable })), () => {}), DEVICES_EVERY_MS)
+    // (A poll: never with the owner key, so as the server owner it has no activity; what the page load had stays.)
+    const t = setInterval(() => api.devicesActivity(true).then(r => setHouse(h => ({ ...h, activityUnavailable: r.activityUnavailable,
+      devices: r.devices.map(d => (d.activity === undefined ? { ...d, activity: h.devices?.find(o => o.id === d.id)?.activity } : d)) })), () => {}), DEVICES_EVERY_MS)
     return () => clearInterval(t)
   }, [panel, isAdmin, unlocked])
 
@@ -172,7 +189,9 @@ function SettingsScreen() {
           <div className="st-tabs" role="tablist">
             <button role="tab" aria-selected={view === 'me'} className={view === 'me' ? 'on' : ''} onClick={() => setView('me')}>{page.name}</button>
             <button role="tab" aria-selected={view === 'household'} className={view === 'household' ? 'on' : ''} onClick={() => setView('household')}>Household</button>
-            {view === 'household' && unlocked && (
+            {/* (Unlocked by the owner key: nothing to lock here; the owner locks their tools on the owner's page.) */}
+            {view === 'household' && unlocked && adminState?.owner && <span className="st-owner" title="Unlocked as the server owner: the owner key, signed in in this tab">Owner</span>}
+            {view === 'household' && unlocked && !adminState?.owner && (
               <button className="st-lock" title="Lock admin on this device" onClick={() => api.adminLock().then(() => setAdminState(s => s && { ...s, unlocked: false }))}>Lock</button>
             )}
           </div>
@@ -215,6 +234,13 @@ function SettingsScreen() {
               <span className="st-ten" aria-hidden>10</span>
               <span className="st-big">{countryName(s.top10_countries[0])}</span>
             </Card>
+            {relays && (
+              <Card label="Watch parties" className="st-party" onClick={() => setPanel('party')}>
+                <span className="st-party-icon" aria-hidden>🎉</span>
+                <span className="st-big">{relays.relays.length ? `${relays.relays.length} ${relays.relays.length === 1 ? 'relay' : 'relays'}` : 'Add a relay'}</span>
+                <span className="st-small">For friends' parties</span>
+              </Card>
+            )}
             {page.usage && (
               <Card label="AI this month" short onClick={() => { setView('household'); setPanel('ai') }}>
                 <span className="st-big">{cost(page.usage.month_cost, page.usage.month_unpriced_calls)}</span>
@@ -296,13 +322,14 @@ function SettingsScreen() {
         <Link className="st-foot-link" to="/licences">Licences and credits</Link>
         <button className="st-foot-link quit" onClick={() => setConfirm({
           title: 'Sign out of this browser?',
-          subtitle: "This browser leaves the household and forgets everything here. To sign in again you'll need a new invite from the household's admin or the server owner.",
-          actions: [{ icon: 'act_remove', label: 'Sign out', run: () => { api.signOut().then(() => navigate('/', { replace: true })) } },
+          subtitle: "This browser leaves this household and forgets what it kept for it (other households on this browser stay). To sign in again you'll need a new invite from the household's admin or the server owner.",
+          actions: [{ icon: 'act_remove', label: 'Sign out', run: () => { api.signOut().then(() => api.reloadAt('/')) } },
                     { icon: 'act_close', label: 'Stay signed in', run: () => {} }],
         })}><Icon name="nav_sign_out" size={16} /> Sign out of this browser</button>
       </div>
 
-      {panel && (!HOUSEHOLD.includes(panel) || unlocked) && <Panel id={panel} page={page} house={house} session={session} onClose={() => setPanel(null)} save={save} setConfirm={setConfirm} reloadHouse={reloadHouse} live={live} saveAi={saveAi} liveShown={liveShown} />}
+      {panel && (!HOUSEHOLD.includes(panel) || unlocked) && <Panel id={panel} page={page} house={house} session={session} onClose={() => setPanel(null)} save={save} setConfirm={setConfirm} reloadHouse={reloadHouse} live={live} saveAi={saveAi} liveShown={liveShown}
+        relays={relays} relaysFailed={relaysFailed} relaysSaved={relaysSaved} reloadRelays={loadRelays} />}
       {editing && (
         <Editor profile={page} onClose={() => setEditing(false)}
           onSave={(c, done) => save(api.changeProfile({ id: page.id, ...c }), done)} />
@@ -344,6 +371,7 @@ function glowOf(tint: string) {
 // ---------- The panel: from the right, a live preview over the choices ----------
 
 const TITLES: Record<PanelId, [string, string]> = {
+  party: ['Watch parties', 'For everyone in the household.'],
   audio: ['Audio', 'Versions in this language play first, dubbed ones too.'],
   subtitles: ['Subtitles', 'Turned on when a film or episode starts. Change them any time while watching.'],
   quality: ['Quality', 'The sharpest version up to this goes first.'],
@@ -377,9 +405,15 @@ type PanelProps = {
   setConfirm: (c: { title: string; subtitle?: string; actions: Action[] } | undefined) => void
   /** A Live TV change (its answer redraws the panel): null, or why it didn't go through. */
   live: LiveSaver
+  /** The household's party relays (null: this server has no watch parties), and what a save answered
+   * (shown at once, with [done] said). */
+  relays?: api.PartyRelays | null
+  relaysFailed: boolean
+  relaysSaved: (r: api.PartyRelays, done?: string) => void
+  reloadRelays: () => void
 }
 
-function Panel({ id, page, house, session, onClose, save, saveAi, setConfirm, reloadHouse, live, liveShown }: PanelProps) {
+function Panel({ id, page, house, session, onClose, save, saveAi, setConfirm, reloadHouse, live, liveShown, relays, relaysFailed, relaysSaved, reloadRelays }: PanelProps) {
   const lim = useLimitsReady()
   const [hover, setHover] = useState<string>()
   useEffect(() => {
@@ -455,6 +489,7 @@ function Panel({ id, page, house, session, onClose, save, saveAi, setConfirm, re
   } else if (id === 'devices') {
     body = house.devices ? (
       <DevicesPanel devices={house.devices} activityUnavailable={house.activityUnavailable}
+        onRemoveUnused={days => { const job = api.removeUnusedDevices(days); return save(job, 'Unused devices removed').then(() => job) }}
         onCode={d => { const job = api.deviceCode(d.id); save(job, `Sign-in code made for ${d.name}`).catch(() => {}); return job }} onRename={(d, name) => save(api.renameDevice(d.id, name), `Renamed to ${name}`)} onRemove={d => setConfirm({
         title: `Remove ${d.name}?`,
         subtitle: d.thisDevice ? 'This browser: it will have to join the household again.' : 'It stops working at once, until it joins again.',
@@ -464,6 +499,10 @@ function Panel({ id, page, house, session, onClose, save, saveAi, setConfirm, re
     ) : <Waiting loaded={house.loaded} />
   } else if (id === 'invites') {
     body = <div className="pn-items"><Invites maker={api.adminInvites} save={save} /></div>
+  } else if (id === 'party') {
+    body = relays ? <PartyRelaysPanel data={relays} onSaved={relaysSaved} onStale={reloadRelays} setConfirm={setConfirm} />
+      : relays === null ? <p className="pn-current">This server has no watch parties.</p>
+      : <Waiting loaded={relaysFailed} />
   } else if (id === 'livetv') {
     body = house.livetv ? <LiveTvPanel data={house.livetv} shown={liveShown} live={live} setConfirm={setConfirm} /> : <Waiting loaded={house.loaded} />
   }
@@ -790,15 +829,18 @@ function ago(iso: string | null) {
   return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
 }
 
-function DevicesPanel({ devices, activityUnavailable, onRename, onRemove, onCode }: {
+function DevicesPanel({ devices, activityUnavailable, onRename, onRemove, onCode, onRemoveUnused }: {
   devices: api.Device[]; activityUnavailable?: boolean; onRename: (d: api.Device, name: string) => Promise<void>; onRemove: (d: api.Device) => void
   /** Makes the device's own sign-in code (shown this once). */
   onCode: (d: api.Device) => Promise<api.NewInvite>
+  /** Removes the devices not used for that many days: their names. */
+  onRemoveUnused: (days: number) => Promise<string[]>
 }) {
   const [open, setOpen] = useState<string>()
   const [code, setCode] = useState<api.NewInvite>()
   const [renaming, setRenaming] = useState(false)
-  const old = api.leftovers(devices)
+  const [unused, setUnused] = useState<{ days: number; asking: boolean; busy?: boolean; removed?: string[] } | null>(null)
+  if (unused) return <RemoveUnused state={unused} set={setUnused} onRemove={onRemoveUnused} />
   const d = devices.find(x => x.id === open)
   if (d && renaming) {
     return (
@@ -816,8 +858,7 @@ function DevicesPanel({ devices, activityUnavailable, onRename, onRemove, onCode
         <Detail mark={<DeviceMark device={d} big />} name={d.name}
           lines={[api.deviceKind(d) === 'tv' ? 'TV' : 'Browser', d.lastUsed ? `Used ${ago(d.lastUsed)}` : 'Not used since it joined',
             `Joined ${new Date(d.joined).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`]}
-          badge={d.thisDevice ? 'This browser' : old.has(d.id) ? 'Left over' : undefined} />
-        {old.has(d.id) && <p className="pn-note top">This {api.deviceKind(d) === 'tv' ? 'TV' : 'browser'} joined again later, so this older entry isn't used any more. It's safe to remove.</p>}
+          badge={d.thisDevice ? 'This browser' : undefined} />
         <Pill icon="act_rate" sub="So you can tell it apart: “Living room TV”" onClick={() => setRenaming(true)}>Rename</Pill>
         {code?.for?.id === d.id && <Fresh invite={code} tv={api.deviceKind(d) === 'tv'} onDone={() => setCode(undefined)} />}
         {!d.thisDevice && code?.for?.id !== d.id && (
@@ -842,10 +883,54 @@ function DevicesPanel({ devices, activityUnavailable, onRename, onRemove, onCode
         </>
       )}
       {devices.map(x => (
-        <Row key={x.id} mark={<DeviceMark device={x} />} name={x.name} badge={x.thisDevice ? 'This browser' : old.has(x.id) ? 'Left over' : undefined}
-          sub={old.has(x.id) ? 'An older entry: it joined again since. Safe to remove' : deviceLine(x)}
+        <Row key={x.id} mark={<DeviceMark device={x} />} name={x.name} badge={x.thisDevice ? 'This browser' : undefined}
+          sub={deviceLine(x)}
           onClick={() => setOpen(x.id)} />
       ))}
+      <Pill icon="act_remove" sub="TVs and browsers nobody has used for a while (never this one)" onClick={() => setUnused({ days: UNUSED_DAYS[1], asking: false })}>Remove unused devices</Pill>
+    </div>
+  )
+}
+
+/** How long unused, for "Remove unused devices" (the server's least is 7 days); 30 at first. */
+const UNUSED_DAYS = [7, 30, 90, 180]
+
+/** "Remove unused devices": how long unused, asked to be sure, then the names of those removed. */
+function RemoveUnused({ state, set, onRemove }: {
+  state: { days: number; asking: boolean; busy?: boolean; removed?: string[] }
+  set: (s: { days: number; asking: boolean; busy?: boolean; removed?: string[] } | null) => void
+  onRemove: (days: number) => Promise<string[]>
+}) {
+  const back = <Back onClick={() => set(null)}>Devices</Back>
+  if (state.removed) {
+    return (
+      <div className="pn-items">
+        {back}
+        <p className="pn-current">{state.removed.length ? `Removed ${state.removed.length === 1 ? '1 device' : `${state.removed.length} devices`}:` : `No device was unused for ${state.days} days.`}</p>
+        {state.removed.length > 0 && <Detail mark={<Icon name="act_remove" size={22} />} name="Removed" lines={state.removed} />}
+      </div>
+    )
+  }
+  if (state.asking) {
+    return (
+      <div className="pn-items">
+        {back}
+        <p className="pn-current">Remove every TV and browser not used for {state.days} days? They stop working at once, until they're invited again. This browser stays.</p>
+        <Pill icon="act_remove" danger onClick={() => {
+          if (state.busy) return
+          set({ ...state, busy: true })
+          onRemove(state.days).then(removed => set({ ...state, busy: false, removed }), () => set({ ...state, busy: false, asking: false }))
+        }}>{state.busy ? 'Removing…' : `Remove devices unused for ${state.days} days`}</Pill>
+        <Pill icon="act_close" onClick={() => set({ ...state, asking: false })}>Keep them</Pill>
+      </div>
+    )
+  }
+  return (
+    <div className="pn-items">
+      {back}
+      <p className="pn-note top">Not used for…</p>
+      {UNUSED_DAYS.map(d => <Item key={d} title={`${d} days`} on={d === state.days} onClick={() => set({ ...state, days: d })} />)}
+      <Pill icon="act_remove" danger onClick={() => set({ ...state, asking: true })}>Remove unused devices</Pill>
     </div>
   )
 }
@@ -933,6 +1018,122 @@ function NowCard({ device, activity: a, onClick, compact }: { device: api.Device
 }
 
 // ---------- Live TV ----------
+
+// ---------- Watch parties: the household's party relays ----------
+
+/** What the server found when it asked a relay, said beside it (the household may keep it all the same). */
+const RELAY_WARNINGS: Record<api.RelayWarning, string> = {
+  unreachable: "Couldn't reach it now",
+  not_public: "Its name leads to a private address: the server can't check it (TVs may still reach it)",
+  not_a_relay: "It answered, but not as a party relay",
+}
+const MOST_RELAYS = 5
+
+/** This server's own party relay (always used), and the household's relays for joining friends'
+ * parties: up to 5, saved as a whole list. Any profile may change them. */
+function PartyRelaysPanel({ data, onSaved, onStale, setConfirm }: {
+  data: api.PartyRelays; onSaved: (r: api.PartyRelays, done?: string) => void; onStale: () => void; setConfirm: Confirmer
+}) {
+  const [open, setOpen] = useState<string | 'add'>()
+  // (One save at a time: each sends the whole list, so two at once could undo each other.)
+  const [saving, setSaving] = useState<string | null>(null)
+  const relay = data.relays.find(r => r.url === open)
+  // The whole list saved; why not (the server's words, with the entry at fault), or null.
+  const save = async (list: { url: string; name?: string }[], done: string, doing: string, added?: number): Promise<string | null> => {
+    setSaving(doing)
+    try {
+      const answer = await api.savePartyRelays(list)
+      // (A relay the server couldn't check is kept all the same: said with the notice.)
+      const warned = answer.warnings?.[0]?.message
+      onSaved(answer, warned ? `${done}. ${warned}` : done)
+      return null
+    } catch (e) {
+      const failed = relayRefusal(e, added)
+      // (A relay already in the list refused: someone changed the list meanwhile; it's asked again.)
+      if (failed.index !== null && failed.index !== added) onStale()
+      return failed.why
+    } finally {
+      setSaving(null)
+    }
+  }
+  const kept = data.relays.map(r => ({ url: r.url, name: r.name }))
+  if (open === 'add') {
+    return (
+      <div className="pn-items">
+        <Back onClick={() => setOpen(undefined)}>Watch parties</Back>
+        <NewPartyRelay onAdd={async (url, name) => {
+          const why = await save([...kept, { url, ...(name ? { name } : {}) }], 'Relay added', 'Adding…', kept.length)
+          if (!why) setOpen(undefined)
+          return why
+        }} />
+      </div>
+    )
+  }
+  if (relay) {
+    return (
+      <div className="pn-items">
+        <Back onClick={() => { if (!saving) setOpen(undefined) }}>Watch parties</Back>
+        <Detail mark={<Mark name={relay.name} big />} name={relay.name} status={relay.warning ? 'warn' : undefined} mono
+          lines={[relay.url, ...(relay.warning ? [RELAY_WARNINGS[relay.warning]] : [])]} />
+        <Pill icon="act_remove" danger onClick={() => { if (!saving) setConfirm({
+          title: `Remove ${relay.name}?`,
+          subtitle: "Friends' parties on it can't be joined from this household any more.",
+          actions: [{ icon: 'act_remove', label: `Remove ${relay.name}`, run: async () => {
+            const why = await save(kept.filter(r => r.url !== relay.url), `${relay.name} removed`, 'Removing…')
+            if (!why) setOpen(undefined)
+            else setConfirm({ title: "Couldn't remove it", subtitle: why, actions: [{ icon: 'act_close', label: 'OK', run: () => {} }] })
+          } },
+                    { icon: 'act_close', label: 'Keep', run: () => {} }],
+        }) }}>{saving ?? 'Remove this relay'}</Pill>
+      </div>
+    )
+  }
+  return (
+    <div className="pn-items">
+      <h4 className="pn-sub">This server's relay</h4>
+      {data.host
+        ? <Detail mark={<Mark name={data.host.name} />} name={data.host.name} lines={[data.host.url, 'Always used: parties started here are on it']} mono />
+        : <p className="pn-note top">This server has no party relay: you can join parties on the relays below, but not start one.</p>}
+      <h4 className="pn-sub">Friends' relays</h4>
+      {data.relays.length === 0 && <p className="pn-note top">Add a friend's party relay to join their parties from this household's TVs.</p>}
+      {data.relays.map(r => (
+        <Row key={r.url} mark={<Mark name={r.name} />} name={r.name} status={r.warning ? 'warn' : undefined}
+          sub={r.warning ? `${r.url} · ${RELAY_WARNINGS[r.warning]}` : r.url} onClick={() => { if (!saving) setOpen(r.url) }} />
+      ))}
+      {saving ? <p className="pn-note">{saving}</p>
+        : data.relays.length < MOST_RELAYS
+        ? <AddRow onClick={() => setOpen('add')}>Add a relay</AddRow>
+        : <p className="pn-note">At most 5 party relays: remove one to add another.</p>}
+    </div>
+  )
+}
+
+/** A relay's address (and a name for it): checked by the server, which says what's wrong in its own words. */
+function NewPartyRelay({ onAdd }: { onAdd: (url: string, name?: string) => Promise<string | null> }) {
+  const [url, setUrl] = useState('')
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [why, setWhy] = useState<string | null>(null)
+  const clean = url.trim()
+  return (
+    <form className="pn-form" onSubmit={async e => {
+      e.preventDefault()
+      if (!clean || busy) return
+      setBusy(true); setWhy(null)
+      const answer = await onAdd(clean, name.trim() || undefined)
+      setBusy(false)
+      if (answer) setWhy(answer)
+    }}>
+      <input className="pn-input" inputMode="url" value={url} placeholder="https://party.example.com" autoFocus spellCheck={false} autoComplete="off"
+        maxLength={300} onChange={e => { setUrl(e.target.value); setWhy(null) }} aria-label="The relay's address" />
+      <input className="pn-input" value={name} placeholder="A name for it (optional)" autoComplete="off"
+        onChange={e => setName(e.target.value)} aria-label="Its name" />
+      {busy ? <p className="pn-test">Checking the relay… This can take a few seconds.</p>
+        : why ? <p className="pn-test bad" role="alert">{why}</p> : null}
+      <div className="pn-buttons"><button className="btn primary" disabled={!clean || busy}>{busy ? 'Checking…' : 'Add'}</button></div>
+    </form>
+  )
+}
 
 /** The household's channel lists, and where the Live TV page's channels come from. A list shows only
  * the address the server masked (it may carry a paid account): the browser never keeps one. */
@@ -1286,20 +1487,18 @@ function DeviceMark({ device, big }: { device: api.Device; big?: boolean }) {
 
 function SourcesSummary({ sources: s }: { sources?: api.Sources }) {
   if (!s) return <><span className="st-big">Add-ons, AI key</span><span className="st-small">Loading…</span></>
-  const extras = s.streamAddons.length + s.subtitleAddons.length
-  const nightcap = s.nightcapAiostreams
-  // Where streams come from: the link services given (through Nightcap's AIOStreams), or an AIOStreams of its own.
-  const keyed = nightcap?.inUse ? nightcap.services.filter(x => x.key).map(x => x.name) : []
-  const streams = s.aiostreams ? 'AIOStreams' : keyed.length ? keyed.join(' + ') : nightcap?.inUse ? 'Streams' : 'AIOStreams'
+  // (Streams come only from the household's stream add-ons.)
+  const streams = s.streamAddons.length > 0
+  const subtitles = s.subtitleAddons.length
   return (
     <>
       <span className="st-dots">
-        <span className={s.aiostreams || keyed.length ? 'on' : ''}><i>{s.aiostreams || keyed.length ? '●' : '○'}</i>{streams}</span>
+        <span className={streams ? 'on' : ''}><i>{streams ? '●' : '○'}</i>Streams</span>
         {/* (Off while the AI can't be used: no model, or the key needed again.) */}
         <span className={s.ai?.provider && s.ai.model ? 'on' : ''}><i>{s.ai?.provider && s.ai.model ? '●' : '○'}</i>AI key</span>
       </span>
       <span className={`st-small${s.failedLately.length ? ' st-lamp' : ''}`}>
-        {extras} more {extras === 1 ? 'add-on' : 'add-ons'}{s.failedLately.length ? ` · ${s.failedLately.length} failed lately` : ''}
+        {s.streamAddons.length} stream {s.streamAddons.length === 1 ? 'add-on' : 'add-ons'} · {subtitles} for subtitles{s.failedLately.length ? ` · ${s.failedLately.length} failed lately` : ''}
       </span>
     </>
   )
@@ -1314,11 +1513,9 @@ const FAILURE: Record<string, string> = { lookup_failed: "didn't answer", lookup
 
 /** What's open in the Sources panel: the list, one saved source, or a new one being added. */
 type Open =
-  | { kind: 'aio' } | { kind: 'ai' } | { kind: 'ai-model' }
+  | { kind: 'ai' } | { kind: 'ai-model' }
   | { kind: api.AddonKind; id: string }
-  | { kind: 'debrid'; id: string }
-  | { kind: 'add'; what: 'aio' | api.AddonKind | 'ai' }
-  | { kind: 'add'; what: 'debrid'; id?: string }
+  | { kind: 'add'; what: api.AddonKind | 'ai' }
 
 const host = (address: string) => address.replace(/^https?:\/\//, '').split('/')[0]
 /** A name for an add-on until it says its own: its host, or for a long one (a cloud service's,
@@ -1352,7 +1549,6 @@ function SourcesPanel({ sources: s, save, saveAi, setConfirm, onRefresh }: { sou
     }, e => { if (latest()) setTests(t => ({ ...t, [key]: { ok: false, error: isOffline(e) ? WORDS.offline : (e as Error).message } })) })
   }, [onRefresh])
   const saved = [
-    ...(s.aiostreams ? [{ key: testKey({ kind: 'aio' }), what: { what: 'aiostreams' } }] : []),
     ...s.streamAddons.map(a => ({ key: testKey({ kind: 'stream', id: a.id }), what: { what: 'stream', id: a.id } })),
     ...s.subtitleAddons.map(a => ({ key: testKey({ kind: 'subtitle', id: a.id }), what: { what: 'subtitle', id: a.id } })),
     // (No test while there's no model: the server can't ask one.)
@@ -1392,46 +1588,6 @@ function SourcesPanel({ sources: s, save, saveAi, setConfirm, onRefresh }: { sou
   })
 
   // ---------- One source ----------
-  const nightcap = s.nightcapAiostreams
-  const service = (id?: string) => nightcap?.services.find(x => x.id === id)
-  if (open?.kind === 'add' && open.what === 'debrid') {
-    const chosen = service(open.id)
-    return (
-      <div className="pn-items">
-        <Back onClick={() => setOpen(chosen && !chosen.key ? { kind: 'add', what: 'debrid' } : undefined)}
-          title={chosen ? `${chosen.name} key` : 'Add a link service'}>{chosen && !chosen.key ? 'Link services' : 'Sources and keys'}</Back>
-        {chosen ? (
-          <>
-            <NewDebridKey name={chosen.name}
-              onSave={key => { setOpen(undefined); return save(api.setDebridKey(chosen.id, key), `${chosen.name} key saved`) }} />
-          </>
-        ) : (
-          <>
-            {nightcap?.services.filter(x => !x.key).map(x => (
-              <Row key={x.id} mark={<Mark name={x.name} />} name={x.name} onClick={() => setOpen({ kind: 'add', what: 'debrid', id: x.id })} />
-            ))}
-          </>
-        )}
-      </div>
-    )
-  }
-  if (open?.kind === 'debrid') {
-    const x = service(open.id)
-    return (
-      <div className="pn-items">
-        <Back onClick={() => setOpen(undefined)}>Sources and keys</Back>
-        {x && <Detail mark={<Mark name={x.name} big />} name={x.name} mono
-          lines={[`Key ${x.key ?? ''}`, nightcap?.inUse ? 'Streams come through it.' : 'Not in use while your own AIOStreams address is set.']} />}
-        {x && <Pill icon="act_unwatched" onClick={() => setOpen({ kind: 'add', what: 'debrid', id: x.id })}>Replace the key</Pill>}
-        {x && <Pill icon="act_remove" danger onClick={() => setConfirm({
-          title: `Remove the ${x.name} key?`,
-          subtitle: nightcap?.services.some(y => y.key && y.id !== x.id) ? 'The other services keep working.' : 'Without a link service key, only files add-ons host themselves can play.',
-          actions: [{ icon: 'act_remove', label: `Remove the ${x.name} key`, run: () => { setOpen(undefined); save(api.setDebridKey(x.id, null), `${x.name} key removed`) } },
-                    { icon: 'act_close', label: 'Keep', run: () => {} }],
-        })}>Remove</Pill>}
-      </div>
-    )
-  }
   if (open?.kind === 'ai-model' && s.ai?.provider) {
     return (
       <div className="pn-items">
@@ -1442,26 +1598,23 @@ function SourcesPanel({ sources: s, save, saveAi, setConfirm, onRefresh }: { sou
   }
   if (open?.kind === 'add') {
     const what = open.what
-    const title = { aio: 'AIOStreams address', stream: 'Stream add-on', subtitle: 'Subtitle add-on', ai: 'AI' }[what as 'aio' | 'stream' | 'subtitle' | 'ai']
+    const title = { stream: 'Stream add-on', subtitle: 'Subtitle add-on', ai: 'AI' }[what]
     return (
       <div className="pn-items">
         <Back onClick={() => setOpen(undefined)} title={title}>Sources and keys</Back>
         {what === 'ai'
           ? <AiForm providers={s.providers} replacing={s.ai} onSave={body => aiSaved(api.setAi(body), 'AI saved')} onLocked={e => saveAi(Promise.reject(e), '')} />
-          : <NewAddress testAs={what === 'aio' ? 'stream' : what as api.AddonKind} label={what === 'aio' ? 'Save' : 'Add'}
-              onSave={url => { setOpen(undefined); return save(what === 'aio' ? api.setAiostreams(url) : api.addAddon(what as api.AddonKind, url), what === 'aio' ? 'AIOStreams address saved' : 'Add-on added') }} />}
+          : <NewAddress testAs={what} label="Add"
+              onSave={url => { setOpen(undefined); return save(api.addAddon(what, url), 'Add-on added') }} />}
       </div>
     )
   }
   if (open) {
     const key = testKey(open as { kind: string; id?: string })
     const t = tests[key]
-    let name = '', address = '', fallback = '', replaceAs: 'aio' | 'ai' | undefined
+    let name = '', address = '', fallback = '', replaceAs: 'ai' | undefined
     let removeIt: () => void = () => {}
-    if (open.kind === 'aio' && s.aiostreams) {
-      fallback = 'AIOStreams'; address = s.aiostreams.address; replaceAs = 'aio'
-      removeIt = () => remove('the AIOStreams address', () => api.setAiostreams(null), 'AIOStreams address removed')
-    } else if (open.kind === 'ai' && s.ai) {
+    if (open.kind === 'ai' && s.ai) {
       const ai = s.ai
       fallback = aiName; address = `Key ${ai.key}`; replaceAs = 'ai'
       removeIt = () => remove('the AI', () => api.setAi(removeBody(ai, s.providers)).then(r => { forgetAiTest(); return r }), 'AI removed')
@@ -1504,28 +1657,10 @@ function SourcesPanel({ sources: s, save, saveAi, setConfirm, onRefresh }: { sou
     const name = nameOf(key, shortName(a.address))
     return <Row key={a.id} mark={<Mark name={name} />} name={name} sub={host(a.address)} status={statusOf(key, name)} onClick={() => setOpen({ kind, id: a.id })} />
   })
-  const offered = nightcap?.available
-  const keys = nightcap?.services.filter(x => x.key) ?? []
   return (
     <div className="pn-items">
-      {offered && (
-        <>
-          <h4 className="pn-sub">Link services</h4>
-          {!nightcap?.inUse ? <p className="pn-note top">Not in use: your own AIOStreams is.</p>
-            : !keys.length ? <p className="pn-note top">No key: only free files play.</p> : null}
-          {keys.map(x => <Row key={x.id} mark={<Mark name={x.name} />} name={x.name} sub={`Key ${x.key}`} status={nightcap?.inUse ? 'ok' : undefined} onClick={() => setOpen({ kind: 'debrid', id: x.id })} />)}
-          {keys.length < (nightcap?.services.length ?? 0) && <AddRow onClick={() => setOpen({ kind: 'add', what: 'debrid' })}>Add a link service</AddRow>}
-        </>
-      )}
-
-      <h4 className="pn-sub">{offered ? 'Own AIOStreams (advanced)' : 'AIOStreams'}</h4>
-      {s.aiostreams ? (() => {
-        const key = testKey({ kind: 'aio' })
-        const name = nameOf(key, 'AIOStreams')
-        return <Row mark={<Mark name={name} />} name={name} sub={host(s.aiostreams.address)} status={statusOf(key, name)} onClick={() => setOpen({ kind: 'aio' })} />
-      })() : <AddRow onClick={() => setOpen({ kind: 'add', what: 'aio' })}>{offered ? 'Use your own instead' : 'Add your AIOStreams address'}</AddRow>}
-
-      <h4 className="pn-sub">Extra streams</h4>
+      <h4 className="pn-sub">Streams</h4>
+      {!s.streamAddons.length && <p className="pn-note top">Add the add-ons streams come from.</p>}
       {addonRows('stream', s.streamAddons)}
       {s.streamAddons.length < lim.maxAddons && <AddRow onClick={() => setOpen({ kind: 'add', what: 'stream' })}>Add a stream add-on</AddRow>}
 
@@ -1696,21 +1831,6 @@ function AiForm({ providers, saved, replacing, onSave, onLocked }: {
         <button type="button" className="btn" disabled={!model.trim() || !keyOk || !urlOk || busy || saving} onClick={() => run(testBody(form))}>{busy ? 'Testing…' : 'Test'}</button>
         <button className="btn primary" disabled={!ready}>{saving ? 'Saving…' : 'Save'}</button>
       </div>
-    </form>
-  )
-}
-
-/** A link service's key: saved straight away (the household's setup is updated with it). */
-function NewDebridKey({ name, onSave }: { name: string; onSave: (key: string) => void }) {
-  const [key, setKey] = useState('')
-  const clean = key.trim()
-  const valid = clean.length >= 8 && !/\s/.test(clean)
-  return (
-    <form className="pn-form" onSubmit={e => { e.preventDefault(); if (valid) onSave(clean) }}>
-      <input className="pn-input" type="password" value={key} autoFocus autoComplete="off" spellCheck={false}
-        placeholder={`${name} API key`} onChange={e => setKey(e.target.value)} aria-label={`${name} API key`} />
-      <p className="pn-test">Find it in your {name} account settings.</p>
-      <div className="pn-buttons"><button className="btn primary" disabled={!valid}>Save</button></div>
     </form>
   )
 }

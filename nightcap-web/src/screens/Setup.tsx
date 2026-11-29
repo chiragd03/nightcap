@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react'
-import { households, join } from '../api'
+import { households, identifyAll, join, myHouseholds, reloadAt, switchHousehold } from '../api'
 import Icon from '../components/Icon'
+import Households from '../components/Households'
 import './Profiles.css' // the Who's watching look
 import { errorWords } from '../errors'
 import './Setup.css'
@@ -42,7 +43,12 @@ export default function Setup() {
     setBusy(true)
     setError(undefined)
     try {
-      await join(how) // the app moves on by itself once this browser has its key
+      // (One this browser has joined already: switched to, not joined twice. Each sign-in as the server says it.)
+      if ('household' in how) await identifyAll()
+      if ('household' in how && myHouseholds().some(h => h.id === how.household)) await switchHousehold(how.household)
+      else await join(how)
+      // (Opened afresh in it: nothing of another household's carried in this page.)
+      reloadAt('/')
     } catch (e) {
       setError(errorWords(e))
       setBusy(false)
@@ -79,7 +85,7 @@ export default function Setup() {
         <p className="setup-lead">
           {!info ? (unreached ? errorWords(unreached) : 'Looking for households…')
             : typing ? `${server} asks for your household's join code. The household's admin has it.`
-            : `This browser joins one household on ${server}.`}
+            : `This browser joins a household on ${server}.`}
         </p>
         {!info && !!unreached && <button className="btn primary setup-retry" onClick={ask}>Try again</button>}
         {/* Where the server runs is set when it's deployed: shown, never changed here. */}
@@ -124,6 +130,8 @@ export default function Setup() {
         )}
 
         {info && error && <p className="setup-error">{error}</p>}
+        {/* The households this browser has joined already: back to one of them. */}
+        <Households hideAlone={false} />
         <a className="setup-owner" href={`${import.meta.env.BASE_URL}server`}>Server owner</a>
       </div>
     </div>

@@ -13,20 +13,14 @@ import (
 )
 
 // The files a server runs from, with Docker Compose, here or on any machine: docker-compose.yml
-// (Postgres if it's made alongside, Nightcap's
-// own AIOStreams if wanted, and the server), the server's settings and keys (nightcap.env) and
+// (Postgres if it's made alongside, and the server), the server's settings and keys (nightcap.env) and
 // Compose's (.env), both readable by their owner only, and a README.
 //
 // At home, the server is on the machine's own network ("host"), as TVs find it by a broadcast on
 // the home network; the rest it reaches on 127.0.0.1. Docker Desktop (Mac, Windows) can't do
 // that, so there the server's port is published instead, and TVs are given its address.
 
-const (
-	serverPortN = 7171
-	// AIOStreams v2.37.0, pinned to its build (the digest wins over the tag): the server's built-in
-	// household setup was made and tested on it, so it moves only after a new version is tested.
-	aioImage = "docker.io/viren070/aiostreams:v2.37.0@sha256:bcfd8580695a50c8f464578a0e25af065f3bd17eac35ed82a733a18342ca9718"
-)
+const serverPortN = 7171
 
 // serverImage is the Nightcap server's image: NIGHTCAP_SERVER_IMAGE when set, else the default.
 func serverImage() string {
@@ -40,23 +34,13 @@ type bundle struct {
 	slug    string
 	plan    plan
 	hostNet bool // the server on the machine's own network (at home, where Docker can do it)
-	aioPort int  // AIOStreams on 127.0.0.1 (for a server on the host's network)
-	aioKey  string
 	image   string
 }
 
 // makeBundle lays out the files for [p]. [hostNetOK]: whether the machine it runs on can put a
 // container on its own network (Linux; not Docker Desktop).
 func makeBundle(p plan, hostNetOK bool) bundle {
-	b := bundle{slug: slugFor(p.settings.name), plan: p, hostNet: p.mode == "home" && hostNetOK, image: serverImage()}
-	b.aioPort = 3000
-	if b.hostNet { // (on this computer's own network: one nothing else, the database included, has)
-		for b.aioPort < 3100 && (!free(b.aioPort) || p.db.docker != nil && p.db.docker.port == b.aioPort) {
-			b.aioPort++
-		}
-	}
-	b.aioKey = hexSecret(32)
-	return b
+	return bundle{slug: slugFor(p.settings.name), plan: p, hostNet: p.mode == "home" && hostNetOK, image: serverImage()}
 }
 
 // hostNetHere: whether this computer's Docker can put a container on its own network.
@@ -76,7 +60,7 @@ var notSlug = regexp.MustCompile(`[^a-z0-9]+`)
 // slugFor is a name for files and Docker ("Nightcap at home": nightcap-at-home).
 func slugFor(name string) string {
 	s := strings.Trim(notSlug.ReplaceAllString(strings.ToLower(name), "-"), "-")
-	if len(s) > 40 { // (room for a -2, and for names made from it: <slug>-aiostreams-data…)
+	if len(s) > 40 { // (room for a -2, and for names made from it: <slug>-server…)
 		s = strings.TrimRight(s[:40], "-")
 	}
 	if s == "" {
@@ -98,13 +82,6 @@ func (b bundle) databaseURL() string {
 	return d.url("db", 5432)
 }
 
-func (b bundle) aioURL() string {
-	if b.hostNet {
-		return fmt.Sprintf("http://127.0.0.1:%d", b.aioPort)
-	}
-	return "http://aiostreams:3000"
-}
-
 // serverEnv is the server's settings, in order. At home there's no PUBLIC_URL: a home server
 // refuses to start with one (it's reached by whatever address the TV found it at).
 func (b bundle) serverEnv() [][2]string {
@@ -115,9 +92,6 @@ func (b bundle) serverEnv() [][2]string {
 		{"PORT", fmt.Sprint(serverPortN)},
 		{"DATABASE_URL", dbURL}, {"TMDB_API_KEY", p.keys.tmdb},
 		{"SECRETS_KEY", p.keys.secretsKey}, {"OWNER_KEY", p.keys.ownerKey},
-	}
-	if p.keys.ownAIO {
-		env = append(env, [2]string{"OWN_AIOSTREAMS_URL", b.ownAIOAddress()})
 	}
 	if p.mode == "cloud" && p.settings.address != "" {
 		env = append(env, [2]string{"PUBLIC_URL", p.settings.address})
@@ -130,14 +104,6 @@ func (b bundle) composeEnv() [][2]string {
 	var env [][2]string
 	if d := b.plan.db.docker; d != nil {
 		env = append(env, [2]string{"DB_PASSWORD", d.password})
-	}
-	if b.plan.keys.ownAIO {
-		env = append(env, [2]string{"AIOSTREAMS_SECRET_KEY", b.aioKey})
-		tmdb := "TMDB_API_KEY"
-		if strings.HasPrefix(b.plan.keys.tmdb, "eyJ") {
-			tmdb = "TMDB_ACCESS_TOKEN"
-		}
-		env = append(env, [2]string{"AIOSTREAMS_" + tmdb, b.plan.keys.tmdb})
 	}
 	return env
 }
@@ -162,6 +128,18 @@ func quoteEnv(v string) string {
 	}
 	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", "$$")
 	return `"` + r.Replace(v) + `"`
+}
+
+// unquoteEnv undoes quoteEnv (and a YAML string's quotes).
+func unquoteEnv(v string) string {
+	v = strings.TrimSpace(v)
+	switch {
+	case len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'':
+		return v[1 : len(v)-1]
+	case len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"':
+		return strings.NewReplacer(`\\`, `\`, `\"`, `"`, "$$", "$").Replace(v[1 : len(v)-1])
+	}
+	return v
 }
 
 func (b bundle) compose() string {
@@ -191,32 +169,6 @@ func (b bundle) compose() string {
 		w("      retries: 30")
 		w("")
 	}
-	if b.plan.keys.ownAIO {
-		w("  aiostreams:")
-		w("    image: %s", aioImage)
-		w("    restart: unless-stopped")
-		w("    environment:")
-		w("      PORT: \"3000\"")
-		w("      BASE_URL: %s", b.aioURL())
-		w("      SECRET_KEY: ${AIOSTREAMS_SECRET_KEY}")
-		for _, kv := range b.composeEnv() {
-			if strings.HasPrefix(kv[0], "AIOSTREAMS_TMDB_") {
-				w("      %s: ${%s}", strings.TrimPrefix(kv[0], "AIOSTREAMS_"), kv[0])
-			}
-		}
-		w("      PROVIDE_STREAM_DATA: \"true\"")
-		w("      REGEX_FILTER_ACCESS: all")
-		w("      SEL_SYNC_ACCESS: all")
-		w("      MAX_ADDONS: \"30\"")
-		w("      ANIME_DB_LEVEL_OF_DETAIL: required")
-		w("    volumes:")
-		w("      - aiostreams-data:/app/data")
-		if b.hostNet {
-			w("    ports:")
-			w("      - \"127.0.0.1:%d:3000\"   # for the server, on this machine", b.aioPort)
-		}
-		w("")
-	}
 	w("  server:")
 	w("    image: %s", b.image)
 	w("    platform: linux/amd64   # its only build so far: ARM machines (Apple Silicon, a Pi) run it translated")
@@ -228,26 +180,13 @@ func (b bundle) compose() string {
 		w("    ports:")
 		w("      - \"%d:%d\"", serverPortN, serverPortN)
 	}
-	if d != nil || b.plan.keys.ownAIO {
-		w("    depends_on:")
-	}
 	if d != nil {
+		w("    depends_on:")
 		w("      db:")
 		w("        condition: service_healthy")
-	}
-	if b.plan.keys.ownAIO {
-		w("      aiostreams:")
-		w("        condition: service_started")
-	}
-	if d != nil || b.plan.keys.ownAIO {
 		w("")
 		w("volumes:")
-		if d != nil {
-			w("  db-data:")
-		}
-		if b.plan.keys.ownAIO {
-			w("  aiostreams-data:")
-		}
+		w("  db-data:")
 	}
 	return s.String()
 }
@@ -339,7 +278,7 @@ func hexSecret(n int) string {
 
 func (b bundle) kubeReadme() string {
 	k := b.plan.kube
-	_, _, server, _ := b.kubeNames()
+	_, server, _ := b.kubeNames()
 	var s strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&s, format+"\n", a...) }
 	w("# %s", b.plan.settings.name)

@@ -29,7 +29,7 @@ func TestParseComposePS(t *testing.T) {
 func TestServerSecretsAndScrub(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "nightcap.env"), []byte("MODE=home\nOWNER_KEY=AAAA-BBBB\nDATABASE_URL=postgresql://nightcap:dbpw1234@db:5432/nightcap\n"), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte("DB_PASSWORD=dbpw1234\nAIOSTREAMS_SECRET_KEY='abcdef'\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte("DB_PASSWORD=dbpw1234\nOTHER_KEY='abcdef'\n"), 0o600)
 	got := serverSecrets(dir)
 	for _, want := range []string{"AAAA-BBBB", "dbpw1234", "abcdef"} {
 		found := false
@@ -71,7 +71,7 @@ func TestServerScreenRunning(t *testing.T) {
 	s := savedServer{Name: "Home", Slug: "home", Where: "docker", Mode: "home", Dir: "/x/home", Address: "http://localhost:7171", Image: "img", Created: time.Now()}
 	m := serverModel(t, s)
 	snap(t, m, "server-looking")
-	m, _ = m.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"schema", "exited", "", 0}, {"aiostreams", "running", "starting", 0}, {"server", "running", "", 0}},
+	m, _ = m.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"schema", "exited", "", 0}, {"server", "running", "starting", 0}},
 		answers: true, name: "Home", mode: "home", households: 2, newer: "yes"}})
 	v := snap(t, m, "server")
 	for _, want := range []string{"Database", "OK", "starting…", "2 households", "a newer one is out", "● running", "Logs", "Update", "Stop"} {

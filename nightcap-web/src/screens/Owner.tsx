@@ -20,13 +20,14 @@ import { errorWords, WORDS } from '../errors'
 // The server's owner (whoever deployed it), after the Connect screen: the households on this
 // server as glass tiles over the glow, and a "New household" tile. A tile opens the side panel
 // (as Sources and keys): the household, its invites, and its choices as pills. Reached at /server
-// with the owner key, kept for this tab only (see api.ownerKey).
+// with the owner key, kept for this tab only (see api.ownerKey). Watch parties: the server's own party relay,
+// set by pasting the connection code its setup made.
 
 const MARK = `${import.meta.env.BASE_URL}brand/mark.png`
 const GLOW = '#2E3F7A'
 const NEW_GLOW = '#24506A'
 
-type Panel = { kind: 'new' } | { kind: 'move' } | { kind: 'household'; id: string }
+type Panel = { kind: 'new' } | { kind: 'move' } | { kind: 'party' } | { kind: 'household'; id: string }
 
 function OwnerScreen() {
   const [data, setData] = useState<Awaited<ReturnType<typeof api.ownerHouseholds>>>()
@@ -41,7 +42,7 @@ function OwnerScreen() {
 
   const reload = useCallback(() => api.ownerHouseholds().then(d => { setData(d); setError(undefined) }, e => {
     // (A wrong key: the key page says so.)
-    if (e instanceof api.WrongOwnerKey) { setError(api.ownerKey.get() ? e.message : undefined); setNeedKey(true) }
+    if (e instanceof api.WrongOwnerKey) { setError(e.hadKey ? e.message : undefined); setNeedKey(true) }
     else setError(errorWords(e))
   }), [])
   useEffect(() => { if (!needKey) reload() }, [needKey, reload])
@@ -49,6 +50,9 @@ function OwnerScreen() {
   // (the server sleeps when idle; it asks GitHub at most once an hour anyway). Nothing said if it can't tell.
   const [version, setVersion] = useState<Awaited<ReturnType<typeof api.ownerVersion>>>()
   useEffect(() => { if (!needKey) api.ownerVersion().then(setVersion, () => {}) }, [needKey])
+  // The server's watch party relay (its row says whether parties are on).
+  const [relay, setRelay] = useState<api.ServerRelayPage>()
+  useEffect(() => { if (!needKey) api.ownerPartyRelay().then(setRelay, () => {}) }, [needKey])
 
   const save = async (job: Promise<unknown>, done: string) => {
     try { await job; notify(done); await reload() } catch (e) { notify(errorWords(e)); throw e }
@@ -110,6 +114,11 @@ function OwnerScreen() {
                 <span className="owner-tool-text"><b>Move households</b><small>To or from another server</small></span>
                 <span className="owner-tool-go"><Icon name="chevron" size={16} /></span>
               </button>
+              <button className="owner-tool" onClick={() => setPanel({ kind: 'party' })}>
+                <span className="owner-tool-disc"><Icon name="nav_party" size={20} /></span>
+                <span className="owner-tool-text"><b>Watch parties</b><small>{!relay ? 'The relay TVs start parties on' : relay.relay ? `On · ${relay.relay.name}` : 'Off · no relay yet'}</small></span>
+                <span className="owner-tool-go"><Icon name="chevron" size={16} /></span>
+              </button>
               <button className="owner-tool" onClick={() => { api.ownerKey.forget(); setData(undefined); setNeedKey(true) }}>
                 <span className="owner-tool-disc"><Icon name="act_lock" size={20} /></span>
                 <span className="owner-tool-text"><b>Lock owner tools</b><small>Forget the key in this browser</small></span>
@@ -121,12 +130,15 @@ function OwnerScreen() {
       </div>
 
       {panel && (
-        <Side title={panel.kind === 'new' ? 'New household' : panel.kind === 'move' ? 'Move households' : open?.name ?? ''}
+        <Side title={panel.kind === 'new' ? 'New household' : panel.kind === 'move' ? 'Move households' : panel.kind === 'party' ? 'Watch parties' : open?.name ?? ''}
           hint={panel.kind === 'new' ? 'Its first profile is its admin, who adds the others and sets up its sources.'
+            : panel.kind === 'party' ? "The party relay this server's TVs start watch parties on. Its setup gives you a connection code to paste here."
             : panel.kind === 'move' ? 'To another Nightcap server: export here, import there. Everything comes along, and TVs carry on once pointed at the new address.'
             : 'A household on this server: its invites, and what you can change.'}
           onClose={() => setPanel(undefined)}>
-          {panel.kind === 'move'
+          {panel.kind === 'party'
+            ? <PartyPanel page={relay} onSaved={p => setRelay(p)} notify={notify} />
+            : panel.kind === 'move'
             ? <MovePanel households={data?.households ?? []} notify={notify} onImported={() => reload()} />
             : panel.kind === 'new'
             ? <NewHousehold onCreate={(name, admin, invite) => {
@@ -199,6 +211,18 @@ function HouseholdPanel({ h, fresh, onInvite, save, onGone }: {
 }) {
   // (A household just made opens on its invites, with its first one's code to copy.)
   const [page, setPage] = useState<'main' | 'invites' | 'rename' | 'admin' | 'delete'>(fresh ? 'invites' : 'main')
+  // (Already joined here: just switched to.)
+  const joined = api.myHouseholds().find(x => x.id === h.id)
+  const [opening, setOpening] = useState(false)
+  // Opens it in this tab: the first time this browser joins it as "Server owner" (an invite of the owner's,
+  // used at once), afterwards it switches to it. Then Who's watching (or Home, if a profile was picked there).
+  const openIt = () => {
+    if (opening) return
+    setOpening(true)
+    const job = api.openAsOwner(h.id)
+    save(job, joined ? `Switched to ${h.name}` : `Joined ${h.name} as ${api.OWNER_DEVICE}`).then(
+      () => api.reloadAt(api.myHouseholds().find(x => x.id === h.id)?.profile ? '/' : '/profiles'), () => setOpening(false))
+  }
   const maker = useMemo(() => api.ownerInvites(h.id), [h.id])
   const back = <Back onClick={() => setPage('main')}>{h.name}</Back>
   const done = () => setPage('main')
@@ -215,6 +239,10 @@ function HouseholdPanel({ h, fresh, onInvite, save, onGone }: {
         <span>{h.admin ? <>Admin profile: <b>{h.admin.name}</b></> : 'No admin profile yet'}</span>
         <span>{count(h.profiles, 'profile')} · {count(h.devices, 'device')} · since {new Date(h.created).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</span>
       </div>
+
+      <h4 className="pn-sub">Open</h4>
+      <Pill icon="nav_home" sub={joined ? (joined.active ? 'This tab is in it now' : 'Switch this tab to it') : `This browser joins it as “${api.OWNER_DEVICE}”, then switches to it`}
+        onClick={openIt}>{opening ? 'Opening…' : 'Open this household'}</Pill>
 
       <h4 className="pn-sub">Invites</h4>
       <Pill icon="add" sub={h.openInvites ? `${count(h.openInvites, 'invite')} waiting · one device each` : 'One device each, within 24 hours'} onClick={() => setPage('invites')}>Invite a device</Pill>
@@ -296,6 +324,79 @@ function DeleteForm({ h, onDelete }: { h: api.OwnedHousehold; onDelete: () => vo
       <input className="pn-input" value={typed} onChange={e => setTyped(e.target.value)} placeholder={`Type ${h.name} to confirm`} aria-label="Household name, to confirm" autoComplete="off" />
       <div className="pn-buttons"><button className="btn danger owner-delete" disabled={!ok}>Delete {h.name}</button></div>
     </form>
+  )
+}
+
+// ---------- Watch parties: the server's relay ----------
+
+/** The server's party relay: what's saved (never its secret), a connection code to paste (a new relay, or the
+ * same one set up again), and Turn off, asked first. */
+function PartyPanel({ page, onSaved, notify }: { page?: api.ServerRelayPage; onSaved: (p: api.ServerRelayPage) => void; notify: (m: string) => void }) {
+  const [step, setStep] = useState<'main' | 'off'>('main')
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const clean = code.trim()
+  const r = page?.relay ?? null
+
+  // (The code carries the relay's secret: sent once, never kept or logged; the field empties once it's saved.)
+  const saveCode = async () => {
+    setBusy(true); setError(undefined)
+    try {
+      const saved = await api.ownerSavePartyRelay(clean)
+      setCode('')
+      onSaved(saved)
+      notify(`Watch parties use ${saved.relay?.name ?? 'the relay'} now`)
+    } catch (e) { setError(api.relayRefusal(e)) } finally { setBusy(false) }
+  }
+  const turnOff = async () => {
+    setBusy(true); setError(undefined)
+    try { onSaved(await api.ownerTurnOffPartyRelay()); notify('Watch parties turned off'); setStep('main') }
+    catch (e) { setError(api.relayRefusal(e)) } finally { setBusy(false) }
+  }
+
+  if (!page) return <div className="pn-items"><p className="pn-current">Loading…</p></div>
+
+  if (step === 'off' && r) {
+    return (
+      <div className="pn-form">
+        <Back onClick={() => { setStep('main'); setError(undefined) }}>Watch parties</Back>
+        <h4 className="pn-sub">Turn off</h4>
+        <p className="pn-current">TVs on this server stop starting watch parties on {r.name}. A party already running carries on, and households can still join parties on their own relays.</p>
+        {error && <p className="pn-test bad">{error}</p>}
+        <div className="pn-buttons"><button className="btn danger owner-delete" disabled={busy} onClick={turnOff}>{busy ? 'Turning off…' : 'Turn off watch parties'}</button></div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="pn-items">
+      {r ? (
+        <div className="owner-facts owner-relay">
+          <span className="mark big" style={{ '--hue': 40 } as CSSProperties} aria-hidden><Icon name="nav_party" size={30} /></span>
+          <span>On: <b>{r.name}</b></span>
+          <dl className="owner-relay-facts">
+            <dt>Address</dt><dd>{r.url}</dd>
+            <dt>Relay ID</dt><dd>{r.relayId}</dd>
+            <dt>Key ID</dt><dd>{r.keyId}</dd>
+          </dl>
+        </div>
+      ) : (
+        <p className="pn-current">Off: TVs on this server can't start watch parties. They can still join them on their households' own relays.</p>
+      )}
+      {page.note && <p className="pn-note warn top">{page.note}</p>}
+
+      <form className="pn-form" onSubmit={e => { e.preventDefault(); if (clean && !busy) saveCode() }}>
+        <h4 className="pn-sub">{r ? 'Change it' : 'Turn it on'}</h4>
+        <input className="pn-input" type="password" value={code} onChange={e => { setCode(e.target.value); setError(undefined) }} placeholder="Paste your relay's connection code"
+          aria-label="Your relay's connection code" autoComplete="off" spellCheck={false} />
+        {error && <p className="pn-test bad">{error}</p>}
+        <div className="pn-buttons"><button className="btn primary" disabled={!clean || busy}>{busy ? 'Checking…' : 'Save'}</button></div>
+        <p className="pn-note">The relay's setup makes the code (it starts nightcap-relay:v1:). An https relay is asked first, to make sure the code is its own.</p>
+      </form>
+
+      {r && <Pill icon="act_remove" danger sub="TVs here stop starting parties" onClick={() => { setStep('off'); setError(undefined) }}>Turn off watch parties</Pill>}
+    </div>
   )
 }
 

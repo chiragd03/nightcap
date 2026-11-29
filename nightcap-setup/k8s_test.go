@@ -19,7 +19,7 @@ func TestKubernetesHome(t *testing.T) {
 	b := kubeSample("home", true)
 	y := b.kubernetes()
 	for _, want := range []string{
-		"kind: Namespace", "name: nightcap-test-db", "kind: StatefulSet", "volumeClaimTemplates", "name: nightcap-test-aiostreams",
+		"kind: Namespace", "name: nightcap-test-db", "kind: StatefulSet", "volumeClaimTemplates",
 		"name: nightcap-test-server", "hostNetwork: true", "dnsPolicy: ClusterFirstWithHostNet", "strategy: {type: Recreate}",
 		"initContainers:", "name: wait-for-db", "pg_isready -h nightcap-test-db", "nodePort: 30171",
 		"protocol: UDP", "app.kubernetes.io/instance: nightcap-test",
@@ -38,10 +38,10 @@ func TestKubernetesHome(t *testing.T) {
 			t.Errorf("secret.yaml hasn't %q:\n%s", want, sec)
 		}
 	}
-	if !strings.Contains(sec, `OWN_AIOSTREAMS_URL: "http://nightcap-test-aiostreams:3000"`) || strings.Contains(sec, "  AIOSTREAMS_URL") {
-		t.Errorf("stream finder: %q", b.ownAIOAddress())
+	if strings.Contains(strings.ToLower(y+sec), "aiostreams") {
+		t.Error("AIOStreams on the cluster")
 	}
-	for _, secret := range []string{"tmdbkey0123456789", "secretsecretsecretsecret", "dbpass123456", "AAAA-BBBB-CCCC-DDDD", b.aioKey} {
+	for _, secret := range []string{"tmdbkey0123456789", "secretsecretsecretsecret", "dbpass123456", "AAAA-BBBB-CCCC-DDDD"} {
 		if strings.Contains(y, secret) {
 			t.Error("a key is in kubernetes.yaml")
 		}
@@ -55,9 +55,9 @@ func TestKubernetesAnywhereOwnDatabase(t *testing.T) {
 	b := kubeSample("cloud", false)
 	b.plan.kube.newNamespace = false
 	y, sec := b.kubernetes(), b.kubeSecret()
-	// (AIOStreams is always replaced, not rolled: its volume is one copy's at a time; the server, only at home.)
-	if n := strings.Count(y, "strategy: {type: Recreate}"); n != 1 {
-		t.Errorf("Recreate %d times, want 1 (AIOStreams only)", n)
+	// (The server is replaced, not rolled, only at home.)
+	if n := strings.Count(y, "strategy: {type: Recreate}"); n != 0 {
+		t.Errorf("Recreate %d times, want none", n)
 	}
 	// (A database it was given: nothing to wait for; the server makes its own tables.)
 	for _, not := range []string{"kind: Namespace", "kind: StatefulSet", "hostNetwork", "imagePullSecrets", "initContainers"} {

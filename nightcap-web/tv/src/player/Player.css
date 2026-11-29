@@ -45,6 +45,10 @@ html.playing, body.playing, body.playing .screen { background: transparent !impo
 .player-eyebrow { color: var(--muted); font-size: 8.5rem; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; white-space: pre; }
 .player-title { overflow: hidden; font: 700 30rem/1.1 'Big Shoulders', sans-serif; white-space: nowrap; text-overflow: ellipsis; }
 .player-title { margin-top: 3rem; }
+/* The title's line: the title (ending in "…" when long), and in a watch party its strip beside it. Here,
+   not in the party's own CSS: every film has this line. */
+.player-title-line { display: flex; align-items: center; min-width: 0; }
+.player-title-line .player-title { min-width: 0; }
 .player-source-line { margin-top: 5rem; color: var(--muted); font-size: 9rem; white-space: pre; }
 /* The round play/pause button, centred on the timeline beside it: gold; focused,
    a soft gold ring round it. */

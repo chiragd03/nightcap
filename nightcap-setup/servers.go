@@ -36,10 +36,6 @@ type savedServer struct {
 	Project     string `json:"project,omitempty"`
 	Region      string `json:"region,omitempty"`
 	MadeProject bool   `json:"madeProject,omitempty"` // made for it (deleted with it)
-	// With Nightcap's own stream finder: the address the server reaches it at.
-	OwnAIO string `json:"ownAIO,omitempty"`
-	// An owner's household setup was put in its database from here (nightcap template).
-	OwnTemplate bool `json:"ownTemplate,omitempty"`
 	// The plugins running next to it.
 	Plugins []savedPlugin `json:"plugins,omitempty"`
 }
@@ -142,8 +138,11 @@ func takenSlugs(docker bool) map[string]bool {
 }
 
 // writeList writes the list whole, through a temp file of its own, so a reader never sees half of it.
-func writeList(data []byte) error {
-	f, err := os.CreateTemp(setupHome(), "servers-*.json")
+func writeList(data []byte) error { return writeWhole(serversFile(), data) }
+
+// writeWhole writes a file of this tool's whole, through a temp file of its own (owner-only).
+func writeWhole(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "list-*.json")
 	if err != nil {
 		return err
 	}
@@ -154,5 +153,5 @@ func writeList(data []byte) error {
 	}
 	f.Close()
 	_ = os.Chmod(f.Name(), 0o600)
-	return os.Rename(f.Name(), serversFile())
+	return os.Rename(f.Name(), path)
 }

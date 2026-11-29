@@ -35,6 +35,7 @@ export const ACCOUNT_PROBLEM = "There's a problem with your streaming account."
 export const RECONNECTING = 'Reconnecting…'
 export const SWITCHING = 'Switching…'
 export const SWITCHING_BACK = 'Switching back…'
+export const STILL_LOOKING = 'Still looking for sources…'
 export const TRY_ANOTHER = 'Try another version'
 export const MAY_NOT_BE_RIGHT = 'May not be right'
 export const OTHER_EPISODES = 'Only other episodes were found. Play one anyway?'
@@ -44,6 +45,12 @@ export const NO_CONNECTION = "Lost the connection. Try again once it's back."
 export const NOT_IN_BROWSER = "Doesn't play in this browser · Try the TV app"
 /** Samsung/LG only: nothing here plays on this TV (a sound or picture it can't decode). */
 export const NOT_ON_THIS_TV = "Doesn't play on this TV"
+/** YouTube's answer for a video it won't play, ever, here: gone (100, or no such id: 2), or not allowed in
+ * another site's player (101, 150, and 152/153: it didn't accept where it's embedded from). (150 is also
+ * what it says today for a video that's gone or blocked where the viewer is: the words don't say which.) */
+export const YOUTUBE_GONE = "This YouTube video isn't available any more."
+export const YOUTUBE_REFUSED = "YouTube won't play this video here."
+const YOUTUBE_LASTING: Record<number, string> = { 2: YOUTUBE_GONE, 100: YOUTUBE_GONE, 101: YOUTUBE_REFUSED, 150: YOUTUBE_REFUSED, 152: YOUTUBE_REFUSED, 153: YOUTUBE_REFUSED }
 
 // ---------- Times ----------
 
@@ -70,7 +77,6 @@ const STILL_AFTER_MS = 8_000
 const ALMOST_AFTER_MS = 60_000
 const OFFLINE_WAIT_MS = 120_000
 const OFFLINE_LOOKBACK_MS = 30_000
-const STARTING_WAIT_MS = 90_000
 /** How long a link ask waits for the server's answer (it follows the add-on itself, 15 s at most). */
 const ASK_TIMEOUT_MS = 25_000
 /** The look at a debrid host's address: one byte asked, this long a call. */
@@ -80,9 +86,25 @@ const PLAIN_CHECK_MS = 4_000
 const SHORTEST_PART = 0.4
 const MIN_UNKNOWN_LENGTH_MS = 90_000
 const DROPPED_BEFORE_END_MS = 3 * 60_000
+/** Versions whose own track lists are read in one ask (the server's limit per call): a round. */
 const VERSIONS_CHECKED = 4
+/** Back on the one before after a version tried for a language pick: this long playing before the next. */
+const HUNT_RESUME_MS = 1_500
 /** A track switched to in a file: "Switching to Hindi…" goes once it's heard, or after this at most. */
 const SWITCH_MOST_MS = 5_000
+/** A failed ask again is asked again after this, this many times in a row at most. */
+const ASK_AGAIN_AFTER_FAIL_MS = 5_000
+const ASK_AGAIN_TRIES = 3
+/** An ask again the server holds (until one more add-on has answered, 25 s at most) is given up on after this
+ * (Android's play call's own timeout: a slow TV or a server waking takes a while). */
+const ASK_AGAIN_TIMEOUT_MS = 90_000
+/** No switch to a better version this close to the end. */
+const SWITCH_NOT_NEAR_END_MS = 5 * 60_000
+/** How long after the player switches by itself a failure of that file still goes back quietly. */
+const AUTO_BACK_MS = 3 * 60_000
+/** The last stretch of an episode (where Up next shows): left there, it counts as finished. */
+const CREDITS_MS = 25_000
+const QUALITY_STEP: Record<string, number> = { '480p': 1, '720p': 2, '1080p': 3, '4K': 4 }
 /** The file whose download was started for a title (its first open had only files not downloaded yet) is
  * remembered this long, so the next open tries it first (as the Android TV does). In memory only. */
 const PREPARING_KEPT_MS = 30 * 60_000
@@ -123,6 +145,10 @@ export type View = {
   current: number
 }
 
+/** What the page says of the moment, for a switch to a better version: whether the video plays, whether
+ * a menu (a panel, Up next) or a jump is under way, and where it is in how long (ms; 0: not known). */
+export type Moment = { playing: boolean; busy: boolean; timeMs: number; lengthMs: number }
+
 /** What the page can tell about the audio of the file playing (the smart way reads its tracks): each
  * track's language, the one playing, and which the page can switch to. */
 export type Tracks = { languages: (string | null)[]; playing: number; switchable?: boolean[]; names?: (string | null)[] } | null
@@ -149,16 +175,43 @@ type Where =
   | { t: 'refused'; service: string; kind: string | null; why: string } | { t: 'offline' }
 type Asked = { where: Where; pausedMs: number; wentOffline: number }
 type Before = { index: number; at: number; want: string | null; language: string | null; heard: string | null
-  quality: string | null; wasQuality: string | null; qualityWant: string | null }
+  quality: string | null; wasQuality: string | null; qualityWant: string | null
+  /** Switched to by the player itself (the wanted version came late): back quietly. */
+  auto?: boolean }
 type More = 'none' | 'offered' | 'looking'
+/** A version's fresh check (the server's /launcher/audio-languages): its tracks' languages, how long it runs,
+ * and why it couldn't be read ("busy", "gone"…; "failed": the ask itself), each null when not known. */
+type VersionRead = { languages: string[] | null; seconds: number | null; why: string | null }
+/** A language picked in Audio that only other versions list, being looked for: what each version's check found
+ * and which were tried and didn't do (by key), how many switches, the one being tried, whether it waits to be
+ * back on the one it left ([origin]) before the next, and whether the links were renewed for it (once). */
+type Hunt = { code: string; name: string; until: number; reads: Map<string, VersionRead>; failed: Set<string>; switches: number
+  trying: string | null; resuming: boolean; origin: string | null; renewed: boolean }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 type Check = 'open' | 'dead' | 'afresh' | 'notNow' | 'silent'
 
-/** One look at an address: its status when the page may read it (cors), else only whether it answered in
- * [ms] (no-cors: no preflight, nothing read, the download stopped at once). */
-async function look(url: string, cors: boolean, ms: number): Promise<{ status: number; retryAfter: number } | 'silent' | 'unreadable' | 'unreachable'> {
+/** A busy file (429, or a 503 saying when to ask again) is asked again this many times before the next copy. */
+const BUSY_TRIES = 3
+
+/** When a busy answer says to ask again (seconds): its Retry-After, else (a 429 or 503) its JSON's
+ * retry_after, as a service says it: {"error": "…", "retry_after": 5}. Null: not said. */
+export async function retryAfterOf(r: { status: number; headers: Headers; text?: () => Promise<string> }): Promise<number | null> {
+  const h = (r.headers.get('Retry-After') || '').trim()
+  if (/^[+-]?\d+$/.test(h)) return Number(h)
+  if ((r.status !== 429 && r.status !== 503) || !r.text) return null
+  try {
+    const o = JSON.parse((await r.text()).slice(0, 2_048)) as { retry_after?: unknown }
+    const n = typeof o.retry_after === 'number' ? Math.trunc(o.retry_after) : typeof o.retry_after === 'string' && /^\d+$/.test(o.retry_after) ? Number(o.retry_after) : 0
+    return n > 0 ? n : null
+  } catch { return null }
+}
+
+/** One look at an address: its status when the page may read it (cors), and when a busy one says to ask
+ * again; else only whether it answered in [ms] (no-cors: no preflight, nothing read, the download stopped at
+ * once). */
+async function look(url: string, cors: boolean, ms: number): Promise<{ status: number; retryAfter: number | null } | 'silent' | 'unreadable' | 'unreachable'> {
   const abort = new AbortController()
   const t = setTimeout(() => abort.abort(), ms)
   try {
@@ -167,7 +220,7 @@ async function look(url: string, cors: boolean, ms: number): Promise<{ status: n
       ...(cors ? { headers: { Range: 'bytes=0-0' } } : { mode: 'no-cors' }),
     })
     if (r.type === 'opaque') return 'unreadable'
-    return { status: r.status, retryAfter: Number(r.headers.get('Retry-After')) || 2 }
+    return { status: r.status, retryAfter: await retryAfterOf(r) }
   } catch {
     // (A plain ask that fails outright: the host can't be found or refuses; a page's own ask, maybe only
     // not let read.)
@@ -179,6 +232,11 @@ async function look(url: string, cors: boolean, ms: number): Promise<{ status: n
   }
 }
 
+/** A play ask: [more] every source; [all] every add-on's (a watch party's); [again] the answer asked again
+ * under its links' token while [pending] add-ons are still answering (the server holds it until one more
+ * has); [signal] calls it off. */
+export type PlayAsk = { binge?: string | null; more?: boolean; audio?: string | null; all?: boolean; again?: string; pending?: number; signal?: AbortSignal }
+
 /**
  * What the session needs from the app it runs in: the web app or the Samsung/LG app (one session, two
  * apps). Everything else in here is the same for both. The TV app
@@ -186,13 +244,13 @@ async function look(url: string, cors: boolean, ms: number): Promise<{ status: n
  */
 export type Host = {
   /** The play answer. Throws on any failure. */
-  play(type: string, videoId: string, o: { binge?: string | null; more?: boolean; audio?: string | null }): Promise<Play>
+  play(type: string, videoId: string, o: PlayAsk): Promise<Play>
   /** Where a playback link leads (link.ts's askLink): AbortError when [signal] fires, TypeError offline. */
   askLink(link: string, signal: AbortSignal): Promise<LinkAnswer>
   /** New links for the same files. TypeError when there's no connection, and only then (a timeout isn't). */
   renewLinks(token: string, runtimeMs: number): Promise<{ token: string; linksExpireAt: number }>
   /** Each version's audio languages, read from its own tracks (null: unread). */
-  audioLanguages(links: string[]): Promise<{ languages: (string[] | null)[] }>
+  audioLanguages(links: string[], o?: { fresh?: boolean }): Promise<{ languages: (string[] | null)[]; seconds?: (number | null)[]; why?: (string | null)[] }>
   sourceFailed(id: string, addon: string, why: string, filename?: string): void
   sourcePlayed(id: string, key: string): void
   sourceGone(id: string, addon: string, key: string): void
@@ -210,6 +268,14 @@ export type Host = {
   headerIndexes: boolean
   /** Who's watching (a profile's id): the next episode's answer asked ahead is theirs only. */
   profileKey(): string
+  /** A watch party's film (the web app only; absent, or null when there's none): which file to try next.
+   * [open]: the untried files it may try now, by the usual rules (never one named as another title's, or
+   * seen gone); [tryable]: the untried files it may try now at all. Null: the usual order. While a party
+   * is on, its file comes before a language swap or wait. [language]: the party's ("": not known); once none of
+   * its files is left, this device's own files in it come first. */
+  party?(): { next(streams: Stream[], open: number[], tryable: number[]): number | null; language(): string
+    /** How [s] stands against the party's file ("exact": its very file), null when there's no party file. */
+    copy?(s: Stream): string | null } | null
 }
 
 export class Session {
@@ -279,6 +345,29 @@ export class Session {
   private versionLook = 0
   private lookingFor: string | null = null
 
+  // Add-ons still answering.
+  /** How many of the household's add-ons were still answering at the last answer: asked again (the server
+   * holds the ask until one more has answered) until none is. */
+  private pending = 0
+  /** The play's links' token (the same for every answer of this play: the links keep their numbers). */
+  private linksToken: string | null = null
+  private switchWithinMs = 0
+  private switchLengthDiffMs = 0
+  /** When the first picture showed (the switch window runs from it). */
+  private firstPictureAt = 0
+  /** The viewer picked something by hand this play (a track, a version): never switched for them. */
+  private handPicked = false
+  /** Nothing could play yet, add-ons still answering: the next answer's files are tried. */
+  private waitingForMore = false
+  /** The ask again under way (one at a time), and how many failed in a row. */
+  private asking: AbortController | null = null
+  private againFailed = 0
+  /** "Hindi not found yet" was said this play (and, should it never come, that it wasn't found). */
+  private notFoundSaid: string | null = null
+  private notFoundEnded = false
+  /** The page's moment (none: never switched). */
+  private page: { moment(): Moment | null; switched?(): void } | null = null
+
   // Language and quality.
   /** The language picked in the player (null: none); the pick as carried (code, "" cleared, null none). */
   audioWant: string | null = null
@@ -328,6 +417,9 @@ export class Session {
   close() {
     this.gone = true
     this.opening++
+    // (An ask again the server is holding: called off.)
+    this.asking?.abort()
+    this.asking = null
     for (const t of this.timers) clearTimeout(t)
     clearTimeout(this.stalled)
     clearTimeout(this.stillTimer)
@@ -360,11 +452,15 @@ export class Session {
       const taken = ahead && ahead.path === path && Date.now() - ahead.at < AHEAD_MAX_AGE_MS ? ahead : null
       if (taken) ahead = null
       const got = taken ? await taken.answer.catch(() => null) : null
-      if (got && (got.streams.length || got.releases != null)) { p = got; this.aheadMore = taken?.more ?? null }
+      // (No files yet but add-ons still answering: taken too, and asked again.)
+      if (got && (got.streams.length || got.releases != null || (got.pending ?? 0) > 0)) { p = got; this.aheadMore = taken?.more ?? null }
     }
     try {
-      // (A reload after the links expired asks for every source again when this play had them all.)
-      p ??= await this.host.play(this.type, this.videoId, { binge: this.binge, audio: this.pickState ?? '*', more: !!this.carryOn && this.askedMore })
+      // (A reload after the links expired asks for every source again when this play had them all. A party's
+      // player asks for every add-on's (all), as the party's check did: the party's file is there even when it
+      // came from a slower add-on.)
+      const more = !!this.carryOn && this.askedMore
+      p ??= await this.host.play(this.type, this.videoId, { binge: this.binge, audio: this.pickState ?? '*', more, ...(!more && this.inParty() ? { all: true } : {}) })
     } catch {
       if (this.gone || attempt !== this.opening) return
       return this.end(COULDNT_FIND)
@@ -388,6 +484,12 @@ export class Session {
       if (i >= 0) return this.playFile(i, carry.at)
     }
     if (p.releases != null) return this.set({ loading: true, line: null, ended: this.host.notOutYet(p.releases) })
+    this.startPlaying()
+  }
+
+  /** The answer's first file played (or, while add-ons are still answering and nothing can play yet, the
+   * loading screen kept, and played when one comes: see answerCame). */
+  private startPlaying() {
     if (!this.streams.length) return this.nothingToPlay()
     // The file whose download was started on an earlier open of this title: tried first.
     this.preparing = preparingKey(this.videoId)
@@ -400,8 +502,9 @@ export class Session {
         if (this.more === 'none' && !this.streams.some((_, i) => this.speaks(i, want))) this.wantMissing = want
       })
     }
-    // (A file asked for first, one being prepared, is kept.)
-    this.playFile((this.preparing ? null : this.deadWantInstead(first)) ?? first, this.resumeAt)
+    // (A file asked for first, one being prepared, is kept. In a party the host's file comes before a
+    // language swap.)
+    this.playFile((this.preparing || this.inParty() ? null : this.deadWantInstead(first)) ?? first, this.resumeAt)
   }
 
   private answer(p: Play) {
@@ -413,6 +516,11 @@ export class Session {
     this.expectedMs = p.runtimeMs ?? 0
     this.notice = p.notice ?? null
     this.linksExpireAt = p.linksExpireAt ?? 0
+    // (A new answer (links that ran out, renewed by a fresh one): an ask again for the old one is called off.)
+    this.asking?.abort()
+    this.asking = null
+    this.againFailed = 0
+    this.gathering(p)
     // (A look for more under way keeps going: its answer is still merged.)
     if (this.more !== 'looking') this.more = p.moreSources ? 'offered' : 'none'
     // The profile's audio language (the server ranked by it), then the title's own.
@@ -422,6 +530,196 @@ export class Session {
     if (this.pickState == null && p.titleAudio) { this.pickState = p.titleAudio; this.audioWant = p.titleAudio }
     this.set({ play: p })
   }
+
+  // ---------- Add-ons still answering ----------
+
+  /** Reads what an answer says about add-ons still answering, and keeps asking while some are. */
+  private gathering(p: Play) {
+    this.pending = Math.max(0, Math.trunc(p.pending ?? 0))
+    if (p.linksToken) this.linksToken = p.linksToken
+    if ((p.switchWithinMs ?? 0) > 0) this.switchWithinMs = p.switchWithinMs!
+    if ((p.switchLengthDiffMs ?? 0) > 0) this.switchLengthDiffMs = p.switchLengthDiffMs!
+    if ((p.audioPickSwitches ?? 0) > 0) this.huntSwitches = p.audioPickSwitches!
+    if ((p.audioPickChecks ?? 0) > 0) this.huntChecks = p.audioPickChecks!
+    if ((p.audioPickMs ?? 0) > 0) this.huntMs = p.audioPickMs!
+    this.askAgain()
+  }
+
+  /** The play asked again under its links' token (the server holds it until one more add-on has answered):
+   * one at a time, until none is left, three failures in a row, or the player closes. */
+  private askAgain() {
+    if (this.asking || this.pending <= 0 || this.gone) return
+    const token = this.linksToken
+    if (!token) return
+    const ctl = new AbortController()
+    this.asking = ctl
+    const timer = this.later(() => ctl.abort(), ASK_AGAIN_TIMEOUT_MS)
+    this.host.play(this.type, this.videoId, { binge: this.binge, audio: this.pickState ?? '*', ...(this.inParty() ? { all: true } : {}),
+      again: token, pending: this.pending, signal: ctl.signal })
+      .then(p => p, () => null).then(p => {
+        clearTimeout(timer)
+        this.timers.delete(timer)
+        // (Called off: the player closed, or a new answer came in its place.)
+        if (this.asking !== ctl || this.gone) return
+        this.asking = null
+        if (!p || typeof p !== 'object' || 'error' in p || !Array.isArray(p.streams)) {
+          // (Not the end, a few times in a row: asked again in a moment. Then nothing more is waited for.)
+          if (++this.againFailed < ASK_AGAIN_TRIES) { this.later(() => this.askAgain(), ASK_AGAIN_AFTER_FAIL_MS); return }
+          this.pending = 0
+          if (this.waitingForMore) {
+            this.waitingForMore = false
+            if (this.everStarted || this.current >= 0) this.outOfFiles(); else this.nothingToPlay()
+          }
+          return
+        }
+        this.againFailed = 0
+        this.answerCame(p)
+      })
+  }
+
+  /** Nothing to try now but add-ons still answering: the loading screen stays, and what they bring is tried. */
+  private holdForMore(): boolean {
+    if (this.pending <= 0 || !this.linksToken) return false
+    this.waitingForMore = true
+    // (What failed stops: should it open late, it isn't played meanwhile and then cut off.)
+    this.stopQuietly()
+    this.showLoading()
+    this.say(this.everStarted ? RECONNECTING : STILL_LOOKING)
+    this.askAgain()
+    return true
+  }
+
+  /** An answer asked for again: its files merged in (the one playing, and anything learned about the others,
+   * kept), then played if nothing was yet, or switched to when it's what the viewer wants. */
+  private answerCame(p: Play) {
+    const want = this.audioWant
+    const wantBefore = want ? this.hasWant(want) : null
+    this.mergeIn(p)
+    this.gathering(p)
+    if (this.waitingForMore) {
+      const next = this.nextToTry()
+      if (next >= 0 || this.pending <= 0) {
+        this.waitingForMore = false
+        if (this.current < 0 && !this.everStarted) return this.startPlaying()
+        this.showLoading()
+        return next >= 0 ? this.playFile(next, this.resumeFrom()) : this.outOfFiles()
+      }
+    }
+    if (this.inParty()) return this.partyFileCame()
+    if (this.maybeSwitch()) return
+    this.notFoundYet()
+    if (want && this.started && wantBefore === false && this.hasWant(want) && this.heardCode() !== want) this.sayAvailable(want)
+  }
+
+  /** An answer merged into the list (an ask again's, or every source's: more=1), never in its place: the new
+   * order first, then the files it no longer has (an add-on's answer may have run out, its files not gone),
+   * the one playing and the one to go back to kept by key, and what this play learned of a file (its tracks,
+   * seen/dead cleared once it played). Late subtitles added by address. Answers landing in any order merge
+   * alike. How many files it added. */
+  private mergeIn(p: Play): number {
+    const old = this.streams, oldKeys = this.keys
+    const fresh = Array.isArray(p.streams) ? p.streams : [], freshKeys = keysOf(fresh)
+    const byKey = new Map(oldKeys.map((k, i) => [k, old[i]] as [string, Stream]))
+    const merged = [
+      ...fresh.map((f, i) => {
+        const o = byKey.get(freshKeys[i])
+        return o ? { ...f, fileAudio: f.fileAudio ?? o.fileAudio, seen: !!f.seen && !!o.seen, dead: !!f.dead && !!o.dead } : f
+      }),
+      ...old.filter((_, i) => freshKeys.indexOf(oldKeys[i]) < 0),
+    ]
+    const mergedKeys = keysOf(merged)
+    const added = mergedKeys.filter(k => !byKey.has(k)).length
+    const now = this.current >= 0 ? this.keyAt(this.current) : null
+    const b = this.before
+    this.streams = merged
+    this.keys = mergedKeys
+    this.current = now != null ? mergedKeys.indexOf(now) : -1
+    const back = b ? mergedKeys.indexOf(oldKeys[b.index] ?? '') : -1
+    this.before = b && back >= 0 ? { ...b, index: back } : null
+    // (Subtitles that came late: added; the page picks them as it would have, when none is showing.)
+    const newSubs = (Array.isArray(p.subtitles) ? p.subtitles : []).filter(n => !this.subtitles.some(x => x.url === n.url))
+    if (newSubs.length) this.subtitles = [...this.subtitles, ...newSubs]
+    if (p.linksExpireAt) this.linksExpireAt = this.linksExpireAt > 0 ? Math.min(this.linksExpireAt, p.linksExpireAt) : p.linksExpireAt
+    if (this.play_) this.set({ play: { ...this.play_, streams: this.streams, subtitles: this.subtitles } })
+    return added
+  }
+
+  /** The wanted version came after another started (it wasn't found in time): switched to, from the same
+   * moment, unless the viewer chose something by hand, it isn't a good moment, or it's another cut. */
+  private maybeSwitch(): boolean {
+    const s = this.streams[this.current]
+    if (!s || !this.started || this.handPicked || this.inParty() || this.before || this.lookingFor || this.switching || this.autoSwitchFailed) return false
+    if (!this.firstPictureAt || Date.now() - this.firstPictureAt > this.switchWithinMs) return false
+    const m = this.page?.moment() ?? null
+    if (!m || !m.playing || m.busy || this.reconnects > 0) return false
+    if (m.lengthMs > 0 && m.lengthMs - m.timeMs < SWITCH_NOT_NEAR_END_MS) return false
+    const open = new Set(this.switchable(this.broke))
+    const step = (r: string) => QUALITY_STEP[r] ?? 0
+    const sameLangs = (a: Stream, b: Stream) => JSON.stringify(a.languages ?? []) === JSON.stringify(b.languages ?? [])
+    const target = this.streams.findIndex((t, i) =>
+      // (A match when this isn't one; or, when it is, a sharper one in the same language: the best one wanted.
+      // A quality the viewer picked (here, or carried from the last episode) holds: only that quality.)
+      open.has(i) && !!t.match && (this.qualityWant == null || t.resolution === this.qualityWant) &&
+      (!s.match || (this.qualityWant == null && step(t.resolution) > step(s.resolution) && sameLangs(t, s) &&
+        (!s.bingeGroup || s.bingeGroup !== this.binge))) &&
+      t.verified !== false && t.cached !== false && !suspect(t) && !t.seen && !t.dead &&
+      !this.broke.has(this.keyAt(i)) && (!(t.seconds! > 0) || !(s.seconds! > 0) || Math.abs(t.seconds! - s.seconds!) * 1000 <= this.switchLengthDiffMs))
+    if (target < 0) return false
+    const w = this.audioWant ?? this.profileAudio[0] ?? null
+    const name = s.match ? (this.streams[target].resolution || 'Better') : w ? SPOKEN[w] ?? w.toUpperCase() : this.streams[target].resolution
+    this.page?.switched?.()
+    this.startNote = `${name} version found – switched`
+    // (Wanted as the profile's when none is picked: a file that turns out not to be in it is left.)
+    this.switchTo(target, `Switching to ${name}…`, { want: this.audioWant ?? (s.match ? null : this.profileAudio[0] ?? null), language: name,
+      byHand: false, auto: true })
+    // (Set by switchTo just now.)
+    const b = this.before as Before | null
+    this.autoBack = b ? { target: this.keyAt(target), back: this.keyAt(b.index), b, at: Date.now() } : null
+    return true
+  }
+
+  /** The wanted language (picked, else the profile's) isn't what's playing: said once while add-ons are still
+   * answering ("Hindi not found yet – playing English"), and once more if none of them had it. */
+  private notFoundYet() {
+    if (!this.started || this.inParty()) return
+    const s = this.streams[this.current]
+    if (!s) return
+    const want = this.audioWant ?? this.profileAudio[0] ?? null
+    if (!want) return
+    // (By its language only, once its tracks are known: the quality isn't what this says.)
+    const heard = this.heardCode()
+    const known = this.tracks ? this.tracks.languages.length > 0 : heard != null
+    if (!known || heard === want || !!s.fileAudio?.includes(want) || (s.languages ?? []).includes(want)) return
+    const name = SPOKEN[want]
+    if (!name) return
+    if (this.pending > 0 && this.notFoundSaid == null) {
+      this.notFoundSaid = want
+      this.note(`${name} not found yet – playing ${(heard && SPOKEN[heard]) || 'this version'}`, BACK_NOTE_MS)
+    } else if (this.pending <= 0 && this.notFoundSaid === want && !this.notFoundEnded && !this.hasWant(want)) {
+      this.notFoundEnded = true
+      this.note(`${name} wasn't found for this one`, BACK_NOTE_MS)
+    }
+  }
+
+  /** In a party: the party's file came after this device started on another copy: switched to it, from where
+   * it is (the party's film player puts it at the party's time). */
+  private partyFileCame() {
+    const party = this.inParty()
+    if (!party || !this.started || this.current < 0 || !party.copy) return
+    const want = this.partyNext(party, false, new Set())
+    if (want == null || want === this.current || this.broke.has(this.keyAt(want))) return
+    // (Only to the party's very file, from a copy that isn't it: never between near copies; never mid-menu or near the end.)
+    if (party.copy(this.streams[this.current]) === 'exact' || party.copy(this.streams[want]) !== 'exact') return
+    const m = this.page?.moment() ?? null
+    if (!m || m.busy) return
+    if (m.lengthMs > 0 && m.lengthMs - m.timeMs < SWITCH_NOT_NEAR_END_MS) return
+    this.showLoading()
+    this.say(SWITCHING)
+    this.playFile(want, this.resumeFrom())
+  }
+
+  /** The page's moment, for a switch to a better version (none given: never switched). */
+  setPage(page: { moment(): Moment | null; switched?(): void } | null) { this.page = page }
 
   // ---------- The order ----------
 
@@ -433,13 +731,18 @@ export class Session {
    * (a browser's own player plays the first). From its header when read, else its name. */
   private fileLangs(s: Stream): string[] {
     // (Without the smart way, a browser plays the first track: a file counts for its first language only.)
-    if (s.fileAudio?.length) return this.smartPossible(s) ? s.fileAudio : s.fileAudio.slice(0, 1)
-    return this.smartPossible(s) ? s.languages ?? [] : (s.languages ?? []).slice(0, 1)
+    return PlayOrder.playableLanguages(s, this.host.tracksSwitchable(s), this.unreadableOf(s))
   }
 
   /** Whether this app can switch among the file's own tracks (it can at all, and its service's files could be read). */
   private smartPossible(s: Stream) {
-    return this.host.tracksSwitchable(s) && !(s.service && (this.unreadableFiles.get(s.service)?.size ?? 0) >= 2)
+    return PlayOrder.tracksPlayable(s, this.host.tracksSwitchable(s), this.unreadableOf(s))
+  }
+
+  /** How many of this file's service's files couldn't be read this play. */
+  private unreadableOf(s: Stream) {
+    const seen = s.service ? this.unreadableFiles.get(s.service) : undefined
+    return seen ? seen.size : 0
   }
 
   /** The file being opened couldn't be read by this browser (its host sends no CORS headers): after two of a
@@ -480,10 +783,37 @@ export class Session {
   }
 
   private nextToTry(first: string | null = null, capped = true) {
+    const party = this.inParty()
+    if (party) {
+      const i = this.partyNext(party, capped)
+      if (i !== null) return i
+    }
+    // (In a party with none of its files left: this device's own, in the party's language first.)
     return PlayOrder.next(this.orderFiles(), this.skip(capped), {
-      want: this.audioWant, quality: this.qualityWant, original: this.original(),
+      want: (party && party.language()) || this.audioWant, quality: this.qualityWant, original: this.original(),
       allowed: new Set(first ? [first] : []), first, now: Date.now(),
     })
+  }
+
+  /** The watch party this film plays in, if any (web). */
+  private inParty() { return this.host.party ? this.host.party() : null }
+
+  /** In a party: its file among the untried ones the order may try now (the Android TV's partyFirst and
+   * partyNext), or null for the usual order. */
+  private partyNext(party: NonNullable<ReturnType<NonNullable<Host['party']>>>, capped: boolean, skip = this.skip(capped)): number | null {
+    const files = this.orderFiles()
+    const now = Date.now()
+    const tryable: number[] = []
+    const open: number[] = []
+    for (let i = 0; i < this.streams.length; i++) {
+      const s = this.streams[i], f = files[i]
+      // (Its service isn't refusing it, and it isn't busy or being prepared: those wait their time.)
+      if (skip.has(this.keyAt(i)) || !(s.url || s.youtube) || !this.browserOk(s) || f.skipped || (f.busyUntil || 0) > now || (f.preparingUntil || 0) > now) continue
+      tryable.push(i)
+      if (!suspect(s) && !s.dead) open.push(i)
+    }
+    const i = party.next(this.streams, open, tryable)
+    return i !== null && tryable.indexOf(i) >= 0 ? i : null
   }
 
   // ---------- Opening a file ----------
@@ -493,6 +823,7 @@ export class Session {
 
   /** Plays source [index] from [at] ms. [address]: where its link leads, already asked (a reconnect). */
   private playFile(index: number, at: number, address?: string, timeout = START_TIMEOUT_MS) {
+    this.waitingForMore = false
     this.startTimeout = timeout
     if (index !== this.current) {
       this.reconnects = 0
@@ -552,10 +883,10 @@ export class Session {
     this.stalled = setTimeout(() => this.stall(attempt), this.startTimeout)
   }
 
-  /** Where a playback link leads now (X-Where: 2), waiting while the server wakes up (90 s at most), the
-   * connection is down (2 min) or the file's service is briefly busy (once, 15 s at most). */
+  /** Where a playback link leads now (X-Where: 2), waiting while the connection is down (2 min) or the file's
+   * service is briefly busy (once, 15 s at most). */
   private async whereItLeads(link: string, attempt: number): Promise<Asked> {
-    let paused = 0, offlineSince = 0, wentOffline = 0, startingSince = 0, waitedBusy = false, waitedOnce = false
+    let paused = 0, offlineSince = 0, wentOffline = 0, waitedBusy = false, waitedOnce = false
     while (attempt === this.opening && !this.gone) {
       const abort = new AbortController()
       const t = setTimeout(() => abort.abort(), ASK_TIMEOUT_MS)
@@ -589,11 +920,6 @@ export class Session {
         if (a.header('X-Dead') === 'account' && service) return done({ t: 'refused', service, kind, why: a.header('X-Why') || 'key' })
         if (a.header('X-Preparing') != null) return done({ t: 'preparing' })
         return done({ t: 'notNow' })
-      } else if (a.status === 503 && a.header('X-Starting') != null) {
-        // Waking up: the same file once it's up.
-        if (!startingSince) startingSince = now
-        if (now - startingSince > STARTING_WAIT_MS) return done({ t: 'notNow' })
-        paused += sleepMs
       } else if (a.status === 503 && a.header('X-Busy') != null && service) {
         // The household's service is busy: a short wait on the same file, once; a longer one, its files wait.
         const wait = (a.retryAfter ?? 5) * 1000
@@ -674,8 +1000,9 @@ export class Session {
 
   /**
    * The page's own look at the address before the video opens it (one byte asked, 8 s a call), as the TV's:
-   * dead on a 404/410 (a followed link's asked afresh once instead, also on a 401/403); a host failing
-   * twice (5xx) or not answering at all the next copy, now, not after 30 s of waiting. (A direct file's
+   * dead on a 404/410 (a followed link's asked afresh once instead, also on a 401/403); a busy file (429, or a
+   * 503 saying when to ask again) asked again up to 3 times; a host failing twice
+   * (5xx) or not answering at all the next copy, now, not after 30 s of waiting. (A direct file's
    * free host or a usenet file being fetched may well be slow and still play: never skipped for that.)
    * Where the host doesn't let a page read its answer, only whether it answers at all. Not for live (HLS).
    */
@@ -716,7 +1043,7 @@ export class Session {
   }
 
   private async checkAddress(url: string, direct: boolean, attempt: number, slowIsNormal: boolean): Promise<Check> {
-    for (let waited = false; attempt === this.opening && !this.gone;) {
+    for (let waited = 0; attempt === this.opening && !this.gone;) {
       const r = await look(url, true, HOST_CHECK_MS)
       if (typeof r === 'string') {
         if (slowIsNormal) return 'open'
@@ -732,11 +1059,14 @@ export class Session {
       const code = r.status
       if (code === 404 || code === 410) return direct ? 'dead' : 'afresh'
       if (code === 401 || code === 403) return direct ? 'open' : 'afresh'
-      // (A busy host, or the host itself failing: once more in a moment; then a busy one is opened anyway,
-      // a failing one left for another copy.)
-      if ((code === 429 || code >= 500) && !waited) waited = true
+      // (A busy host, or a service still getting the file (a 503 saying when to ask again): the same file
+      // again in a moment, BUSY_TRIES times; then a busy host's is opened anyway. The host itself failing
+      // (a 503 and the like): once more in a moment, then another copy.)
+      if (code === 429 && waited < BUSY_TRIES) waited++
+      else if (code === 503 && r.retryAfter !== null && waited < BUSY_TRIES) waited++
+      else if (code >= 500 && waited === 0) waited++
       else return code >= 500 ? 'notNow' : 'open'
-      await sleep(Math.min(8_000, Math.max(1_000, r.retryAfter * 1000)))
+      await sleep(Math.min(10_000, Math.max(1_000, (r.retryAfter !== null ? r.retryAfter : 2) * 1000)))
     }
     return 'open'
   }
@@ -765,6 +1095,7 @@ export class Session {
         }
       }
       if (!fresh.token) return false
+      if (this.linksToken === token) this.linksToken = fresh.token
       const swap = (u: string) => u.replace(`/s/${token}/`, `/s/${fresh.token}/`)
       this.streams = this.streams.map(s => (s.url ? { ...s, url: swap(s.url) } : s))
       this.subtitles = this.subtitles.map(s => ({ ...s, url: swap(s.url) }))
@@ -804,7 +1135,7 @@ export class Session {
     this.set({ open: null })
     // (Asked afresh from the second try: the debrid link itself may have died. Never for usenet, where
     // asking again starts a new download.)
-    const afresh = this.reconnects > 1 && s.kind !== 'usenet'
+    const afresh = this.reconnects > 1 && s.kind !== 'usenet' && !s.direct
     const link = afresh ? s.url + (s.url!.includes('?') ? '&' : '?') + 'fresh=1' : s.url!
     this.whereItLeads(link, attempt).then(asked => {
       if (!this.gone && attempt === this.opening) this.whereCame(asked, at, false, afresh)
@@ -817,6 +1148,7 @@ export class Session {
   startedPlaying(attempt: number, at = -1) {
     if (attempt !== this.opening || this.started) return
     this.started = true
+    if (!this.firstPictureAt) this.firstPictureAt = Date.now()
     this.everStarted = true
     clearTimeout(this.stalled)
     clearTimeout(this.stillTimer)
@@ -836,9 +1168,35 @@ export class Session {
     this.played.add(this.keyAt(this.current))
     if (this.tracks) this.pickedTrack = { key: this.keyAt(this.current), index: this.tracks.playing }
     this.checkAudio()
-    // The source you picked works: after a little while, there's nothing to go back to.
-    const b = this.before
-    if (b) this.later(() => { if (this.before === b) this.before = null }, KEEP_BEFORE_MS)
+    this.notFoundYet()
+    // The source you picked works: after a little while (an error clip "plays" a moment before it's caught),
+    // there's nothing to go back to. (By the file, not the Before: a merge of the list rebuilds it. Still on
+    // this file this long after: a language pick's hunt is over.)
+    if (this.before && this.current >= 0) {
+      const key = this.keyAt(this.current)
+      this.later(() => {
+        if (!this.started || this.current < 0 || this.keyAt(this.current) !== key) return
+        this.before = null
+        if (this.hunt?.trying === key) this.hunt = null
+      }, KEEP_BEFORE_MS)
+    }
+    // Back on the one before after a version tried for a language pick: the next one, once it plays.
+    const h = this.hunt
+    if (h && h.resuming && this.current >= 0 && this.keyAt(this.current) !== h.trying) {
+      h.resuming = false
+      // (Only back on the one it left: should that one have failed too and another be playing, the hunt is
+      // over, and said so.)
+      if (this.keyAt(this.current) !== h.origin) this.huntEnd(h, false)
+      else {
+        this.lookingFor = h.name
+        this.hold(`Switching to ${h.name}…`)
+        this.later(() => {
+          if (this.hunt !== h) return
+          // (Not playing just then (reconnecting): its next start goes on.)
+          if (this.started) this.huntNext(); else h.resuming = true
+        }, HUNT_RESUME_MS)
+      }
+    }
     // (Picked up where this play began: said once, plainly.)
     if (!this.resumedSaid) {
       this.resumedSaid = true
@@ -876,6 +1234,19 @@ export class Session {
     if (attempt === this.opening && !this.gone) this.failed(why, o)
   }
 
+  /** YouTube's player said no, with its code (null: none, or its player didn't load). The code goes with
+   * the failure, so the server's log says why. One it will always give (gone, not allowed embedded) rules the
+   * video out for this play, with no "Keep trying" for it: when nothing else is left, its plain words end
+   * the play. Another (5: its player's own error) may be a moment's: tried as any failure is. */
+  youTubeError(attempt: number, code: number | null) {
+    if (attempt !== this.opening || this.gone) return
+    const lasting = code != null ? YOUTUBE_LASTING[code] : undefined
+    if (lasting) this.youTubeEnding = lasting
+    this.failed(`couldn't be opened${code != null ? ` (error ${code})` : ''}`, lasting ? { retry: false, network: false } : {})
+  }
+  /** The words for a YouTube video ruled out by its code (see youTubeError). */
+  private youTubeEnding: string | null = null
+
   private notTheVideo(len: number, ended = false) {
     const tooShort = this.expectedMs > 0 ? this.expectedMs * SHORTEST_PART : MIN_UNKNOWN_LENGTH_MS
     return (len > 0 || ended) && (len < tooShort || (this.expectedMs <= 0 && len < this.resumeAt))
@@ -909,6 +1280,7 @@ export class Session {
       this.lookingFor = null
       this.versionLook++
       this.letGo()
+      this.hunt = null
       this.note(this.notAvailableNow(name), BACK_NOTE_MS)
     }
     const at = this.resumeFrom()
@@ -929,11 +1301,28 @@ export class Session {
     const b = this.before
     if (b) {
       this.before = null
-      this.wentBack = backLine(b)
+      // (A version tried for a language pick: back, and the next one tried once this plays.)
+      if (!this.huntTryFailed()) this.backTo(b)
       this.goneBack(b)
       this.showLoading()
       this.say(SWITCHING_BACK)
       return this.playFile(b.index, b.at)
+    }
+    // A file the player switched to by itself failing later (an error clip that "ends" after a while): back
+    // to the one it was playing, from here, as quietly.
+    const a = this.autoBack
+    if (a && this.current >= 0 && this.keyAt(this.current) === a.target && Date.now() - a.at < AUTO_BACK_MS) {
+      this.autoBack = null
+      // (No other switch of its own this play, the old file found or not.)
+      this.autoSwitchFailed = true
+      const index = this.keys.findIndex((k, i) => k === a.back && i !== this.current)
+      if (index >= 0) {
+        this.backTo(a.b)
+        this.goneBack(a.b)
+        this.showLoading()
+        this.say(SWITCHING_BACK)
+        return this.playFile(index, this.resumeFrom())
+      }
     }
     // (One the server judged isn't the connection's: never put back. Ruled out only when it stays tried.)
     if (network) this.failedAt.set(key, Date.now())
@@ -944,11 +1333,13 @@ export class Session {
     if (next < 0) return this.moreOrGiveUp(at)
     // Out of time, with files left: plain words.
     if (Date.now() > this.budgetEnd) return this.giveUp(COULDNT_PLAY)
-    // About to leave the wanted language: its busy or preparing file may be worth a wait first.
-    const wait = this.wantWait(next)
+    // About to leave the wanted language: its busy or preparing file may be worth a wait first. (Not in a
+    // party: there the host's file, or the closest, comes first.)
+    const party = this.inParty()
+    const wait = party ? null : this.wantWait(next)
     if (wait != null) return this.waitThen(wait)
     // Or, the wanted language only in files seen dead: the best of them, once.
-    const dead = this.deadWantInstead(next)
+    const dead = party ? null : this.deadWantInstead(next)
     if (dead != null) { this.showLoading(); return this.playFile(dead, at) }
     // Few left of the ones that could play: more are asked for meanwhile.
     if (PlayOrder.mainLeft(this.orderFiles(), this.tried) <= FEW_LEFT) this.lookForMoreQuietly()
@@ -1039,25 +1430,11 @@ export class Session {
     }
     if (!p) { this.more = 'offered'; return done(0) }
     this.more = 'none'
-    const fresh = p.streams
-    const added = fresh.length - this.streams.length
-    if (added <= 0) return done(0)
     const want = this.audioWant
     const wantBefore = want ? this.hasWant(want) : null
-    // The same source in the new list: by add-on and file name (and which of several alike).
-    const old = this.streams
-    const freshKeys = keysOf(fresh)
-    const place = (i: number) => (i >= 0 && old[i] ? freshKeys.indexOf(this.keyAt(i)) : -1)
-    const now = place(this.current)
-    const b = this.before
-    const back = b ? (() => { const i = place(b.index); return i >= 0 ? { ...b, index: i } : null })() : null
-    // (Should the one playing not be there, it's kept, last, so nothing changes under it.)
-    if (now >= 0 || this.current < 0) { this.streams = fresh; this.current = now }
-    else { this.streams = [...fresh, old[this.current]]; this.current = this.streams.length - 1 }
-    this.keys = keysOf(this.streams)
-    this.before = back
-    if (p.linksExpireAt) this.linksExpireAt = this.linksExpireAt > 0 ? Math.min(this.linksExpireAt, p.linksExpireAt) : p.linksExpireAt
-    if (this.play_) this.set({ play: { ...this.play_, streams: this.streams } })
+    // (Merged, as an ask again's answer is: files that came by asking again aren't lost, whichever lands first.)
+    const added = this.mergeIn(p)
+    if (added <= 0) return done(0)
     // The wanted language came with them while another plays: it's in Audio now, and said so (once).
     if (want && this.started && wantBefore === false && this.hasWant(want) && this.heardCode() !== want) this.sayAvailable(want)
     done(added)
@@ -1066,12 +1443,15 @@ export class Session {
   // ---------- Nothing left ----------
 
   private nothingToPlay() {
+    // (Add-ons still answering: their answers first.)
+    if (this.holdForMore()) return
     // (The server has more to ask: those first, before saying there's nothing.)
     if (this.more === 'offered' && !this.askedMore) return this.moreOrGiveUp(this.resumeAt)
     this.outOfFiles()
   }
 
   private outOfFiles() {
+    if (this.holdForMore()) return
     // (Every source still being asked for: its answer first.)
     if (this.more === 'looking') {
       this.stopQuietly()
@@ -1173,6 +1553,9 @@ export class Session {
 
   private giveUp(message: string) {
     this.openAnyway = null
+    // Every source a YouTube video YouTube won't play here, said so: never "Keep trying" for those.
+    if (message === COULDNT_PLAY && this.youTubeEnding && !this.canKeepTrying() &&
+      this.streams.every((s, i) => suspect(s) || (!!s.youtube && this.ruledOut.has(this.keyAt(i))))) return this.end(this.youTubeEnding)
     // Nothing played this time: asked whether to keep trying.
     if (message === COULDNT_PLAY && this.canKeepTrying()) return this.askKeepTrying()
     this.end(message)
@@ -1262,7 +1645,7 @@ export class Session {
     this.tracks = tracks
     // (Only once it plays: what's playing then is the track to come back to.)
     if (tracks && this.started) this.pickedTrack = { key: this.keyAt(this.current), index: tracks.playing }
-    if (this.started) this.checkAudio()
+    if (this.started) { this.checkAudio(); this.notFoundYet() }
   }
 
   /** "Hindi isn't available right now. Still in English." (the second part when another is heard). */
@@ -1296,7 +1679,7 @@ export class Session {
   /** The audio languages other files the player could switch to now name (Audio lists them). */
   languagesElsewhere(except: Set<string> = new Set()): string[] {
     const out: string[] = []
-    for (const i of this.switchable(except)) for (const l of this.fileLangs(this.streams[i])) if (l !== 'und' && !out.includes(l)) out.push(l)
+    for (const i of this.switchable(except)) for (const l of this.knownLanguages(i)) if (l !== 'und' && !out.includes(l)) out.push(l)
     return out
   }
 
@@ -1318,7 +1701,8 @@ export class Session {
   private hasWant = (want: string) => !!SPOKEN[want] && this.languagesElsewhere(this.broke).includes(want)
 
   private sayAvailable(want: string) {
-    if (this.availableSaid) return
+    // (Not while a picked language is being looked for: that says its own.)
+    if (this.availableSaid || this.hunt) return
     this.availableSaid = true
     this.wantMissing = null
     this.note(`${languageName(want)} audio is available now`, BACK_NOTE_MS)
@@ -1350,17 +1734,29 @@ export class Session {
       if (this.pickToSave != null) this.pickHeard = true
       return
     }
-    // (A track that says nothing of its language may be it: only when each says, is it known not there.)
-    const here = this.hereCodes()
-    if (!here || here.includes(picked) || here.some(l => l == null || l === 'und')) return
+    // A version tried for a language pick: what its tracks say here wins over what was read of it (its name,
+    // its header), once all of them are listed. (A track that says nothing of its language may be it: only
+    // when each says, is it known not there.)
+    const key = this.current >= 0 ? this.keyAt(this.current) : ''
+    const tryingIt = !!key && this.hunt?.trying === key
+    if (tryingIt) {
+      const t = this.tracks
+      const readN = this.hunt!.reads.get(key)?.languages?.length ?? 0
+      if (!t || !t.languages.length || t.languages.length < readN || t.languages.some(l => l == null || l === 'und' || l === picked)) return
+      this.readAudio.set(key, t.languages.filter((l): l is string => !!l))
+    } else {
+      const here = this.hereCodes()
+      if (!here || here.includes(picked) || here.some(l => l == null || l === 'und')) return
+    }
     const name = languageName(picked)
     const b = this.before
     if (b) {
       this.before = null
+      const hunting = this.huntTryFailed(false)
       this.goneBack(b)
       this.showLoading()
       this.say(SWITCHING_BACK)
-      this.wentBack = backLine(b)
+      if (!hunting) this.backTo(b)
       this.playFile(b.index, this.resumeFrom())
     } else if (this.more === 'offered' && !this.askedMore && this.wantMissing !== picked) {
       // (More sources may have it: asked first; this is looked at again when they're in.)
@@ -1371,6 +1767,8 @@ export class Session {
       // (Already said it's in Audio now.)
     } else if (this.more !== 'looking' && this.hasWant(picked)) {
       this.sayAvailable(picked)
+    } else if (this.pending > 0) {
+      // (Add-ons still answering: it may come yet, and is switched to if it does: see notFoundYet.)
     } else if (this.more !== 'looking' && !this.lineSaid) {
       // Said once in a binge. A file in it that was there but couldn't play now: "right now".
       this.lineSaid = true
@@ -1381,14 +1779,35 @@ export class Session {
 
   /** The viewer picked [code] in Audio: wanted from now on, through the binge, and kept for the show. */
   private picked(code: string) {
+    this.autoBack = null
     this.audioWant = code
     // (A language now: no longer a track by its number.)
     this.carriedTrack = null
-    this.pickState = code === this.profileAudio[0] ? '' : code
+    // (The profile's own, picked over another kept for the show, is kept as itself: that choice stays.)
+    this.pickState = code === this.profileAudio[0] && !this.pickState ? '' : code
     this.pickToSave = this.pickState
     this.pickHeard = false
     this.lineSaid = false
   }
+
+  /** What's said once back on [b]: a viewer's pick that didn't work is told; a switch the player made by
+   * itself that didn't (a late "English" file that wasn't the episode) goes back without a word, and its
+   * "version found – switched" isn't said either. (The file is in broke: not switched to again.) */
+  private backTo(b: Before) {
+    if (!b.auto) { this.wentBack = backLine(b); return }
+    this.wentBack = null
+    this.startNote = null
+    // (Not tried again, nor another late one this play: one flip back and forth is enough.)
+    if (this.streams[this.current]) this.broke.add(this.keyAt(this.current))
+    this.autoSwitchFailed = true
+  }
+
+  /** A switch the player made by itself didn't work this play: it makes no other. */
+  private autoSwitchFailed = false
+  /** The file the player switched to by itself and the one it left (by their keys: the list is merged and
+   * re-ranked as answers come), and when: gone back to, quietly, should it fail within AUTO_BACK_MS (an error
+   * clip that "ends" after a while). A file failing after playing well is just a failure. */
+  private autoBack: { target: string; back: string; b: Before; at: number } | null = null
 
   private goneBack(b: Before) {
     // (A pick that didn't hold isn't sent.)
@@ -1401,6 +1820,7 @@ export class Session {
   /** A new pick: any language look under way is called off, and its "Switching to…" note goes. */
   private cancelPick() {
     this.versionLook++
+    this.hunt = null
     if (this.lookingFor) { this.lookingFor = null; this.letGo() }
   }
 
@@ -1429,7 +1849,8 @@ export class Session {
       if (heard) here.push({ code: heard, track: 0, on: true })
     }
     const hereCodes = here.map(h => h.code)
-    const elsewhere = this.languagesElsewhere().filter(c => !hereCodes.includes(c) && !!SPOKEN[c])
+    // (Not from a version that wouldn't play for a pick this play: picking it would only fail again.)
+    const elsewhere = this.languagesElsewhere(this.huntBad).filter(c => !hereCodes.includes(c) && !!SPOKEN[c])
     return { here, elsewhere }
   }
 
@@ -1447,6 +1868,8 @@ export class Session {
       if (!switchTrack()) return this.note(`Couldn't switch to ${name} right now`)
       if (code) this.picked(code)
       this.pickedTrack = { key: this.keyAt(this.current), index: track }
+      this.handPicked = true
+      this.autoBack = null
       const group = this.streams[this.current]?.bingeGroup
       this.carriedTrack = code == null && group ? `${group}|${track}` : null
       return this.note(`Audio: ${name}`)
@@ -1461,6 +1884,8 @@ export class Session {
     }
     if (code) this.picked(code)
     this.pickedTrack = { key: this.keyAt(this.current), index: track }
+    this.handPicked = true
+    this.autoBack = null
     // (A track that doesn't say its language goes on, by its number, in the same release.)
     const group = this.streams[this.current]?.bingeGroup
     this.carriedTrack = code == null && group ? `${group}|${track}` : null
@@ -1487,61 +1912,199 @@ export class Session {
     this.checkAudio()
   }
 
-  /** A language only other versions list: the server reads the best few's own track lists, and the first
-   * that has it is switched to, from the same moment; if it won't play or hasn't it after all, back. */
+  /** A language picked in Audio that only other versions list, being looked for (see huntNext). */
+  private hunt: Hunt | null = null
+  /** The server's limits for a hunt (the play answer's audioPick*). */
+  private huntSwitches = 3
+  private huntChecks = 8
+  private huntMs = 90_000
+  /** The tracks' languages read from a version's own file this play, by key (they outlive a merge of the
+   * list): Audio and a pick go by them. */
+  private readAudio = new Map<string, string[]>()
+  /** Versions a language pick's hunt switched to this play that wouldn't play: not offered in Audio, nor
+   * tried, again this play. (Other breaks are as before: a busy or dropped one may well play now.) */
+  private huntBad = new Set<string>()
+
+  /** The languages a version's tracks are known to be in, for Audio's list and a pick: what was read of its
+   * file this play (a read with a track that doesn't say isn't enough to rule one out), else as before. */
+  private knownLanguages(i: number): string[] {
+    const s = this.streams[i]
+    const r = this.readAudio.get(this.keyAt(i))
+    return r && r.indexOf('und') < 0 ? this.fileLangs({ ...s, fileAudio: r }) : this.fileLangs(s)
+  }
+
+  /**
+   * A language only other versions list: every version that claims it, best first, is checked afresh on the
+   * server just before it's switched to (its link followed again: still the file, not an error clip; its own
+   * track list; its length), a few at a time (VERSIONS_CHECKED) while what's playing carries on, saying so.
+   * The first that has it is switched to, from the same moment. If that one won't play, or isn't in it after
+   * all, the player goes back to the one it was on and tries the next, within the server's limits (switches,
+   * checks, time). Only then is it said not to be there: "for this one" when every version was read and none
+   * has it, "right now" when some couldn't be read or wouldn't play. One the check couldn't confirm is only
+   * switched to when none is confirmed, and only as the first try. Called off by another pick, the file
+   * playing failing, or the player closing.
+   */
   findVersion(code: string) {
-    const name = languageName(code)
+    this.cancelPick()
+    this.hunt = { code, name: languageName(code), until: Date.now() + this.huntMs, reads: new Map(), failed: new Set(), switches: 0,
+      trying: null, resuming: false, origin: null, renewed: false }
+    this.huntNext()
+  }
+
+  /** The versions still worth looking at for [h], best first: not broken this play, not tried in it, not read
+   * to be without it; dead and lately seen ones last, then by how sure it is, then verified first. */
+  private huntCandidates(h: Hunt): number[] {
     const files = this.orderFiles()
     const original = this.original()
-    const all = this.switchable()
-      .filter(i => PlayOrder.speaks(files[i], code, original))
-      .sort((a, b) => (PlayOrder.level(files[a], code, original) - PlayOrder.level(files[b], code, original)) ||
-        ((this.streams[a].verified === false ? 1 : 0) - (this.streams[b].verified === false ? 1 : 0)) || a - b)
-    this.cancelPick()
-    if (!all.length) return this.note(`${name} isn't available for this one`, BACK_NOTE_MS)
-    const look = this.versionLook
-    // Its own header already says so: switched to at once.
-    if (PlayOrder.level(files[all[0]], code, original) === 0) {
-      this.pendingPick = code
-      return this.switchTo(all[0], `Switching to ${name}…`, { want: code, language: name })
+    const rank = (i: number) => {
+      const s = this.streams[i]
+      return [PlayOrder.level(files[i], h.code, original), s.dead ? 1 : 0, s.seen ? 1 : 0, s.verified === false ? 1 : 0, i]
     }
-    const candidates = all.slice(0, VERSIONS_CHECKED).map(i => ({ key: this.keyAt(i), s: this.streams[i] }))
-    this.lookingFor = name
-    this.hold(`Switching to ${name}…`)
-    this.host.audioLanguages(candidates.map(c => c.s.url!)).then(r => r.languages, () => null).then(found => {
-      if (this.gone || look !== this.versionLook) return
-      this.lookingFor = null
-      if (!found) { this.letGo(); return this.note(this.notAvailableNow(name), BACK_NOTE_MS) }
-      // (Without the smart way, only a file whose first track it is plays it.)
-      const has = candidates.findIndex((c, k) => (this.smartPossible(c.s) ? found[k]?.includes(code) : found[k]?.[0] === code))
-      // (A track that doesn't say may be it, in a file named for it; one naming none only when its header was read.)
-      const maybe = candidates.findIndex((c, k) => {
-        const named = (c.s.languages ?? []).includes(code)
-        return named ? found[k] == null || found[k]!.includes('und') : JSON.stringify(found[k]) === '["und"]'
-      })
-      const pick = has >= 0 ? has : maybe
-      if (pick < 0) { this.letGo(); return this.note(`${name} isn't available for this one`, BACK_NOTE_MS) }
-      const index = this.keys.indexOf(candidates[pick].key)
-      if (index < 0) { this.letGo(); return this.note(this.notAvailableNow(name), BACK_NOTE_MS) }
-      this.pendingPick = code
-      const read = found[pick]
-      if (read) this.streams = this.streams.map((s, i) => (i === index ? { ...s, fileAudio: read } : s))
-      this.letGo()
-      this.switchTo(index, `Switching to ${name}…`, { want: code, language: name })
+    return this.switchable(new Set([...this.huntBad, ...h.failed]))
+      .filter(i => PlayOrder.speaks(files[i], h.code, original))
+      .filter(i => { const r = this.readAudio.get(this.keyAt(i)); return !r || r.indexOf('und') >= 0 || r.indexOf(h.code) >= 0 })
+      .map(i => ({ i, r: rank(i) }))
+      .sort((a, b) => { for (let k = 0; k < a.r.length; k++) if (a.r[k] !== b.r[k]) return a.r[k] - b.r[k]; return 0 })
+      .map(x => x.i)
+  }
+
+  /** A read length far too short for this title (an error clip or a sample); unknown isn't. */
+  private tooShort = (seconds: number | null) => seconds != null && seconds > 0 && this.expectedMs > 0 && seconds * 1000 < this.expectedMs * SHORTEST_PART
+
+  /** Whether a read of version [i] has [code] as this app plays it (without the smart way, its first track). */
+  private readHas = (i: number, languages: string[], code: string) =>
+    (this.smartPossible(this.streams[i]) ? languages.indexOf(code) >= 0 : languages[0] === code)
+
+  /** The hunt's next step: switch to a version shown to have it; else read the next few; else one that may
+   * have it; else said not to be there. */
+  private huntNext() {
+    const h = this.hunt
+    if (!h || this.gone) return
+    const most = this.inParty() ? 1 : this.huntSwitches
+    if (h.switches >= most || Date.now() > h.until) return this.huntEnd(h, false)
+    const candidates = this.huntCandidates(h)
+    const sure = candidates.find(i => {
+      const r = h.reads.get(this.keyAt(i))
+      return !!r && r.why == null && !!r.languages && this.readHas(i, r.languages, h.code) && !this.tooShort(r.seconds)
     })
+    if (sure != null) return this.huntSwitch(h, sure)
+    // (Links too old to follow: renewed first, then on.)
+    if (!h.renewed && this.linksExpireAt > 0 && Date.now() > this.linksExpireAt - LINKS_MARGIN_MS) {
+      h.renewed = true
+      this.lookingFor = h.name
+      this.hold(`Switching to ${h.name}…`)
+      const look = this.versionLook
+      return void this.renewLinks().then(ok => {
+        if (this.hunt !== h || look !== this.versionLook || this.gone) return
+        if (ok && this.started) this.huntNext(); else this.huntEnd(h, false)
+      })
+    }
+    const toRead = candidates.filter(i => !h.reads.has(this.keyAt(i)))
+    const checksLeft = this.huntChecks - h.reads.size
+    if (toRead.length && checksLeft > 0) return this.huntRead(h, toRead.slice(0, Math.min(VERSIONS_CHECKED, checksLeft)))
+    // (One that may have it: a track that doesn't say its language, in a file named for it, or a file whose
+    // header said it; one with no track language only when its header was read. One the check couldn't settle
+    // when its name or its header says so, as before the check. Never one read as gone, refused or being
+    // prepared, nor one far too short.)
+    const maybe = candidates.find(i => {
+      const r = h.reads.get(this.keyAt(i))
+      const s = this.streams[i]
+      const claimed = (s.languages ?? []).indexOf(h.code) >= 0 || (s.fileAudio ?? []).indexOf(h.code) >= 0
+      if (!r) return claimed
+      if (r.why === 'gone' || r.why === 'refused' || r.why === 'preparing') return false
+      if (this.tooShort(r.seconds)) return false
+      if (r.why != null || !r.languages) return claimed
+      return claimed ? r.languages.indexOf('und') >= 0 : JSON.stringify(r.languages) === '["und"]'
+    })
+    // (Only as the hunt's first try: one not confirmed to have it is tried once, as a pick always was; the
+    // next ones are only those a check showed to have it.)
+    if (maybe != null && h.switches === 0) return this.huntSwitch(h, maybe)
+    // ("For this one" only when every other version claiming it was read without it: not when one was busy,
+    // broke, or left out for another reason.)
+    const files = this.orderFiles()
+    const original = this.original()
+    const definite = h.failed.size === 0 && this.streams.map((_, i) => i).filter(i => i !== this.current && PlayOrder.speaks(files[i], h.code, original))
+      .every(i => {
+        const r = h.reads.get(this.keyAt(i))
+        return !!r && r.why == null && !!r.languages && r.languages.indexOf('und') < 0 && r.languages.indexOf(h.code) < 0
+      })
+    this.huntEnd(h, definite)
+  }
+
+  private huntEnd(h: Hunt, definite: boolean) {
+    if (this.hunt !== h) return
+    this.hunt = null
+    this.lookingFor = null
+    this.letGo()
+    this.note(definite ? `${h.name} isn't available for this one` : this.notAvailableNow(h.name), BACK_NOTE_MS)
+  }
+
+  /** Reads [indices]' files afresh on the server (one ask, at most its 4), then the next step. */
+  private huntRead(h: Hunt, indices: number[]) {
+    this.lookingFor = h.name
+    this.hold(`Switching to ${h.name}…`)
+    const look = this.versionLook
+    // (By key: more sources may be merged while they're read, which moves the list.)
+    const round = indices.map(i => ({ key: this.keyAt(i), url: this.streams[i].url! }))
+    this.host.audioLanguages(round.map(r => r.url), { fresh: true }).then(r => r, () => null).then(found => {
+      if (this.gone || look !== this.versionLook || this.hunt !== h) return
+      round.forEach(({ key }, k) => {
+        const languages = found && Array.isArray(found.languages) ? found.languages[k] ?? null : null
+        const read: VersionRead = !found ? { languages: null, seconds: null, why: 'failed' }
+          : { languages, seconds: typeof found.seconds?.[k] === 'number' ? found.seconds[k] as number : null, why: found.why?.[k] ?? null }
+        h.reads.set(key, read)
+        if (read.languages) this.readAudio.set(key, read.languages)
+      })
+      this.huntNext()
+    })
+  }
+
+  private huntSwitch(h: Hunt, index: number) {
+    const key = this.keyAt(index)
+    if (h.origin == null && this.current >= 0) h.origin = this.keyAt(this.current)
+    h.switches++
+    h.trying = key
+    h.resuming = false
+    this.lookingFor = null
+    this.pendingPick = h.code
+    // What its file said, in order: it's opened straight in that track.
+    const read = h.reads.get(key)?.languages
+    if (read) this.streams = this.streams.map((s, i) => (i === index ? { ...s, fileAudio: read } : s))
+    this.letGo()
+    this.switchTo(index, `Switching to ${h.name}…`, { want: h.code, language: h.name })
+  }
+
+  /** The version being tried for the hunt didn't do (wouldn't play, or isn't in it): back to the one before,
+   * quietly, and on to the next once that plays again. False when it isn't the hunt's. */
+  private huntTryFailed(wontPlay = true): boolean {
+    const h = this.hunt
+    if (!h || this.current < 0 || h.trying !== this.keyAt(this.current)) return false
+    const key = this.keyAt(this.current)
+    h.failed.add(key)
+    // (One that played, in other languages, keeps those in Audio: what it was heard in is in readAudio.)
+    if (wontPlay) this.huntBad.add(key)
+    h.trying = null
+    // (In a party: one try, as the party's file changes for everyone with it.)
+    if (this.inParty()) { this.hunt = null; return false }
+    h.resuming = true
+    this.wentBack = null
+    this.startNote = null
+    return true
   }
 
   /** Plays source [i] from where this one is, saying [status] while it opens. */
   private switchTo(i: number, status: string, o: { want?: string | null; language?: string | null; quality?: string | null
-    previousQuality?: string | null; canGoBack?: boolean } = {}) {
-    const { want = this.audioWant, language = null, quality = null, previousQuality = this.qualityWant, canGoBack = true } = o
+    previousQuality?: string | null; canGoBack?: boolean; byHand?: boolean; auto?: boolean } = {}) {
+    const { want = this.audioWant, language = null, quality = null, previousQuality = this.qualityWant, canGoBack = true, byHand = true, auto = false } = o
+    if (byHand) this.handPicked = true
+    if (!auto) this.autoBack = null
     const at = this.resumeFrom()
     if (!canGoBack) this.before = null
     if (this.started && canGoBack) {
       const heard = this.heardCode()
       const res = this.streams[this.current]?.resolution
       this.before = { index: this.current, at, want: this.audioWant, language, heard: heard ? SPOKEN[heard] ?? null : null,
-        quality, wasQuality: res ? QUALITY_NAMES[res] ?? null : null, qualityWant: previousQuality }
+        quality, wasQuality: res ? QUALITY_NAMES[res] ?? null : null, qualityWant: previousQuality, ...(auto ? { auto: true } : {}) }
     }
     this.audioWant = want
     this.showLoading()
@@ -1611,12 +2174,12 @@ export class Session {
 
   /** What Quality lists: Auto (with what's playing), each quality there's a file of in the language playing,
    * and whether "Try another version" is there. */
-  qualityChoices(): { auto: string | null; qualities: string[]; another: boolean } {
+  qualityChoices(only?: (s: Stream) => boolean): { auto: string | null; qualities: string[]; another: boolean } {
     const lang = this.languageNow()
     const failedHere = this.failedHere()
     const usable = this.streams.map((_, i) => i).filter(i => {
       const s = this.streams[i]
-      return !suspect(s) && s.cached !== false && (!!s.youtube || !!s.url) && this.browserOk(s) && !failedHere.has(this.keyAt(i))
+      return !suspect(s) && s.cached !== false && (!!s.youtube || !!s.url) && this.browserOk(s) && !failedHere.has(this.keyAt(i)) && (!only || only(s))
     })
     const speakers = usable.filter(i => this.speaks(i, lang))
     const inLang = speakers.length ? speakers : usable
@@ -1647,8 +2210,9 @@ export class Session {
   /** Auto picked in Quality. */
   pickAuto() { this.cancelPick(); this.qualityWant = null }
 
-  /** A quality picked: the best file of it in the language playing, from the same moment. */
-  pickQuality(q: string) {
+  /** A quality picked: the best file of it in the language playing, from the same moment. [only]: the
+   * files it may be (a watch party's version). */
+  pickQuality(q: string, only?: (s: Stream) => boolean) {
     if (this.qualityWant === q) return
     this.cancelPick()
     const previous = this.qualityWant
@@ -1660,10 +2224,12 @@ export class Session {
     const speakers = this.streams.map((_, i) => i).filter(i => !failedHere.has(this.keyAt(i)) && this.speaks(i, lang))
     const langKnown = speakers.length > 0
     // (Only files of that quality, in the language playing when there are any: a quality pick never quietly changes the language.)
-    const other = this.streams.map((_, i) => i).filter(i => this.streams[i].resolution !== q || (langKnown && !this.speaks(i, lang))).map(this.keyAt)
+    const other = this.streams.map((_, i) => i).filter(i => this.streams[i].resolution !== q || (langKnown && !this.speaks(i, lang))
+      || (!!only && !only(this.streams[i]))).map(this.keyAt)
     const pick = PlayOrder.next(this.orderFiles(), new Set([...failedHere, ...other]), { want: lang, quality: q, original: this.original() })
     if (pick < 0) { this.qualityWant = previous; return this.note(`${name} isn't available for this one`, BACK_NOTE_MS) }
-    this.switchTo(pick, `Switching to ${name}…`, { quality: name, previousQuality: previous })
+    // (A quality picked isn't a version picked: it only limits a switch to a better one to that quality.)
+    this.switchTo(pick, `Switching to ${name}…`, { quality: name, previousQuality: previous, byHand: false })
   }
 
   /** "Try another version": the next copy in the same language and quality, from the same moment; this one
@@ -1703,6 +2269,63 @@ export class Session {
 
   // ---------- Saving ----------
 
+  /** A save is being made ([positionMs] of [durationMs]; [finished]: the end reached): an episode watched to
+   * the end, or left in the credits, in another language than the profile's keeps it as the show's (see
+   * keepHeardLanguage), sent with this very save. */
+  saving(positionMs: number, durationMs: number, finished = false) {
+    if (!this.everStarted) return
+    // (The language heard, while it plays: at the very end its tracks may be gone. None when they don't say.)
+    // (Not cleared when no track is said to play: kept from the last time one was, as on the Android TV.)
+    if (this.started && !finished && this.heardKnown()) { const now = this.heardCode(); if (now) this.lastHeard = now }
+    const credits = this.started && durationMs > 0 && !this.notTheVideo(durationMs) && durationMs - positionMs <= CREDITS_MS
+    if (finished || credits) this.keepHeardLanguage()
+  }
+  private lastHeard: string | null = null
+
+  /** On to the next episode, however early (the Next episode button mid-way too): the language heard is kept as
+   * the show's, as at the end (keepHeardLanguage), sent with the save that follows. Not while the profile's is
+   * still being looked for (add-ons still answering, more sources, a language looked through or tried): it may
+   * yet be found. Called before that save. */
+  leavingForNext() {
+    if (this.pending <= 0 && this.more !== 'looking' && !this.lookingFor && !this.hunt) this.keepHeardLanguage()
+  }
+
+  /** Whether the language heard is known from the file itself: its tracks as read here, else its header as
+   * the server read it (a browser playing it as it is plays its first track). */
+  private heardKnown() {
+    if (this.tracks) return this.tracks.languages.length > 0
+    return !!this.streams[this.current]?.fileAudio?.length
+  }
+
+  /** The language keepHeardLanguage would keep now, or null: a series, outside a party, nothing picked or kept
+   * for it, no version picked by hand, heard in a language that isn't the profile's (which only happens when no
+   * file in the profile's played: none found, or the ones said to be in it broke). */
+  private keptLanguage(): string | null {
+    if (this.type !== 'series' || this.inParty() || this.pickState != null || this.handPicked) return null
+    // (At the very end a player may say no track plays: the one heard last, then.)
+    const heard = (this.started && this.heardKnown() ? this.heardCode() : null) ?? this.lastHeard
+    const profile = this.profileAudio[0]
+    if (!heard || !profile || heard === profile) return null
+    // (A file the server has in the profile's language, its track merely tagged otherwise (a tool's default
+    // "English" on every track): not a reason.)
+    const s = this.streams[this.current]
+    if (s && (s.match || s.fileAudio?.includes(profile))) return null
+    return heard
+  }
+
+  /** An episode watched to the end in another language than the profile's (its own wasn't found: a Hindi
+   * show, English wanted), with no language picked for the show: that language is kept as the show's, so its
+   * next episodes start in it (from Up next, Home or its page) with no look for the profile's. A language
+   * picked in Audio (or kept before) is left as it is; picking one changes it. */
+  private keepHeardLanguage() {
+    const heard = this.keptLanguage()
+    if (!heard) return
+    this.pickState = heard
+    this.audioWant = heard
+    this.pickToSave = heard
+    this.pickHeard = true
+  }
+
   /** The picks to send with a save (the audio one only once heard), until a save goes through. */
   picksToSend(): { audioPick?: string; subtitlePick?: string } {
     return {
@@ -1738,20 +2361,23 @@ export class Session {
    * it hasn't the picked language and the server has more; the next episode takes them. */
   prefetchNext(nextId: string) {
     const binge = this.streams[this.current]?.bingeGroup ?? null
-    const path = aheadPath('series', nextId, binge, this.pickState, this.host.profileKey())
+    // (With the language this episode would keep, so the next one's ask is the same.)
+    const kept = this.pickState == null ? this.keptLanguage() : null
+    const pick = this.pickState ?? kept
+    const path = aheadPath('series', nextId, binge, pick, this.host.profileKey())
     // (Once per path, however it went: the TV asks once an episode.)
     if (this.prefetched === path || ahead?.path === path) return
     this.prefetched = path
-    const answer = this.host.play('series', nextId, { binge, audio: this.pickState ?? '*' })
+    const answer = this.host.play('series', nextId, { binge, audio: pick ?? '*' })
     const entry: NonNullable<typeof ahead> = { path, at: Date.now(), answer }
     ahead = entry
     answer.catch(() => { if (ahead === entry) ahead = null })
-    const want = this.audioWant
+    const want = this.audioWant ?? kept
     answer.then(p => {
       const missing = want != null && this.wantMissing !== want && p.moreSources &&
         !p.streams.some(x => PlayOrder.speaks({ key: '', verified: x.verified !== false, languages: x.fileAudio ?? x.languages ?? [] }, want, p.originalLanguage))
       if (missing && ahead === entry) {
-        entry.more = this.host.play('series', nextId, { binge, audio: this.pickState ?? '*', more: true })
+        entry.more = this.host.play('series', nextId, { binge, audio: pick ?? '*', more: true })
         entry.more.catch(() => {})
       }
     }, () => {})
@@ -1770,6 +2396,7 @@ export class Session {
     const b = this.before
     if (this.started || !b) return false
     this.before = null
+    this.hunt = null
     this.wentBack = null
     this.goneBack(b)
     this.showLoading()

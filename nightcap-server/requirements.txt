@@ -20,3 +20,7 @@ rebulk==6.0.1
 babelfish==0.6.1
 python-dateutil==4.0.0
 tzdata==2026.6
+# The extensions' signature check (extensions.py: Ed25519), and what it needs.
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.12

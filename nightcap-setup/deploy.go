@@ -117,14 +117,9 @@ func (d *deployer) saved() savedServer {
 	if d.finished {
 		status = ""
 	}
-	own := ""
-	if p.keys.ownAIO {
-		own = d.b.ownAIOAddress()
-	}
 	return savedServer{Status: status, Name: p.settings.name, Slug: d.b.slug, Where: p.where, Mode: p.mode, Dir: d.dir,
 		Address: addr, Image: d.b.image, Created: time.Now(), Context: p.kube.context, Namespace: p.kube.namespace,
-		MadeNamespace: d.madeNamespace, Account: p.cloud.account, Project: p.cloud.project, Region: p.cloud.region, MadeProject: d.madeProject,
-		OwnAIO: own}
+		MadeNamespace: d.madeNamespace, Account: p.cloud.account, Project: p.cloud.project, Region: p.cloud.region, MadeProject: d.madeProject}
 }
 
 func newDeployer(p plan) *deployer {
@@ -145,7 +140,7 @@ func newDeployer(p plan) *deployer {
 	b.slug = uniqueSlug(b.slug, dirFor, takenSlugs(here))
 	dir := dirFor(b.slug)
 	d := &deployer{dir: dir, b: b, here: here, out: make(chan deployMsg, 64)}
-	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey, b.aioKey}
+	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey}
 	if p.db.docker != nil {
 		d.secrets = append(d.secrets, p.db.docker.password)
 	}
@@ -193,9 +188,6 @@ func (d *deployer) steps() []deployStep {
 		s := []deployStep{{title: "Checking the cluster"}, {title: "Writing the files"}, {title: "Sending it to the cluster"}}
 		if d.b.plan.db.docker != nil {
 			s = append(s, deployStep{title: "Starting the database"})
-		}
-		if d.b.plan.keys.ownAIO {
-			s = append(s, deployStep{title: "Starting AIOStreams"})
 		}
 		return append(s, deployStep{title: "Starting Nightcap"}, deployStep{title: "Checking it answers"})
 	}

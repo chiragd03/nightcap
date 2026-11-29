@@ -1,3 +1,4 @@
+import AppNotice from './components/AppNotice'
 import { Suspense } from 'react'
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom'
 import Boundary from './components/Boundary'
@@ -27,6 +28,8 @@ const Licences = lazyScreen(() => import('./screens/Licences'), m => m.default)
 const LiveTv = lazyScreen(loadLive, m => m.default)
 const LiveBrowse = lazyScreen(loadLive, m => m.LiveBrowse)
 const LivePlayer = lazyScreen(loadLive, m => m.LivePlayer)
+const LivePartyPlayer = lazyScreen(loadLive, m => m.LivePartyPlayer)
+const Party = lazyScreen(() => import('./screens/Party'), m => m.default)
 
 /** While a screen opened straight from its address (a reload, a link) is on its way. */
 const screenWait = <Waiting after={300} />
@@ -52,6 +55,7 @@ function Gate() {
   return (
     <>
       <Rail />
+      <AppNotice />
       {/* Keyed by profile, so switching profile loads everything afresh. */}
       <main key={profileId}>
         <Boundary>
@@ -73,6 +77,8 @@ function Gate() {
               <Route path="/live" element={<LiveTv />} />
               <Route path="/live/browse" element={<LiveBrowse />} />
               <Route path="/live/watch/:channel" element={<LivePlayer />} />
+              <Route path="/live/party" element={<LivePartyPlayer />} />
+              <Route path="/party" element={<Party />} />
               <Route path="*" element={<Problem words="This page isn't available right now." back />} />
             </Routes>
           </Suspense>

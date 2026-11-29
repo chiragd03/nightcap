@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 os.environ.setdefault("TMDB_API_KEY", "unused")
 
-from . import livetv  # noqa: E402
+from . import extensions, livetv  # noqa: E402
 from .config import S  # noqa: E402
 from .http import get_text  # noqa: E402
 from .livetv_places import COUNTRIES, INTERNATIONAL, LANGUAGES  # noqa: E402
@@ -54,8 +54,12 @@ def main():
 
 
 _ATTR = re.compile(r"""([A-Za-z][\w-]*)=("[^"]*"|'[^']*')""")
-# (Live TV's optional extension, if it's here, checks what it reads itself, and adds its item field.)
-extension = livetv.extension
+# (Live TV's optional extension, if the server's extensions are set up (extensions.py), checks what it
+# reads itself, and adds its item field. A tool, not a server starting: it waits longer for them.)
+extensions.load(seconds=60)
+extension = livetv._extension()
+if extensions.expected() and not extension:
+    print("(Live TV's extension isn't loaded, so its items aren't checked: see the lines above)")
 ITEM_KEYS = {"x-id", "x-row", "x-start", "x-end", "x-status", "x-about", "x-event-id", "x-channel",
              *([extension.FIELD] if extension else [])}
 
@@ -91,7 +95,7 @@ def personal(text):
         return False
     print("\nPersonal list fields")
     print(f"Header fields:         {', '.join(sorted(header)) or 'none'}")
-    names = extension.check(lines) if extension else set()
+    names = extension.check(lines) if extension and callable(getattr(extension, "check", None)) else set()
     used = Counter(k for a in items for k in a if k.startswith("x-"))
     print(f"Items:                 {len(items)}")
     print(f"Item fields used:      {', '.join(f'{k} {n}' for k, n in sorted(used.items())) or 'none'}")

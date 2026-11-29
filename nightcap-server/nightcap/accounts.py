@@ -29,8 +29,16 @@ def account_id():
 
 
 def settings():
-    aid = account_id()
+    return settings_of(account_id())
+
+
+def settings_of(aid):
+    """Account [aid]'s settings (kept SETTINGS_TTL; a change clears them, see forget_settings)."""
     return cached(f"account:{aid}", lambda: (store.account(aid) or {}).get("settings") or {}, ttl=SETTINGS_TTL)
+
+
+def forget_settings(aid):
+    cache.drop(f"account:{aid}")
 
 
 def timezone():
@@ -195,5 +203,5 @@ def check_settings(body):
 def update_settings(body):
     aid = account_id()
     row = store.update_account_settings(aid, check_settings(body))
-    cache.drop(f"account:{aid}")
+    forget_settings(aid)
     return row["settings"]

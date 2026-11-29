@@ -2,7 +2,7 @@
 // TV can play. The session itself is the web app's.
 
 import { askLink, linkPath } from '../../../src/player/link'
-import { NOT_ON_THIS_TV, type Host } from '../../../src/player/session'
+import { NOT_ON_THIS_TV, type Host, type PlayAsk } from '../../../src/player/session'
 import { notOutYet } from '../../../src/player/words'
 import type { Play, Stream } from '../../../src/types'
 import * as api from '../api'
@@ -13,10 +13,13 @@ import * as store from '../store'
 const PLAY_TIMEOUT_MS = 90_000
 
 /** The play request's path (the session's: [audio] always sent, "*" for the one saved for this show). */
-export function playPath(type: string, videoId: string, o: { binge?: string | null; more?: boolean; audio?: string | null }) {
+export function playPath(type: string, videoId: string, o: PlayAsk) {
   const q = [`audio=${encodeURIComponent(o.audio ?? '*')}`]
   if (o.binge) q.push(`binge=${encodeURIComponent(o.binge)}`)
   if (o.more) q.push('more=1')
+  // (Every add-on's (a watch party's); asked again under the links' token while add-ons are still answering.)
+  if (o.all) q.push('all=1')
+  if (o.again) q.push(`again=${encodeURIComponent(o.again)}`, `pending=${o.pending ?? 0}`)
   return `/launcher/play/${type}/${encodeURIComponent(videoId)}.json?${q.join('&')}`
 }
 
@@ -49,13 +52,14 @@ export function canPlay(s: Stream, tv: Kind = kind, https = location.protocol ==
 }
 
 export const tvHost: Host = {
-  play: (type, videoId, o) => api.call<Play>(playPath(type, videoId, o), { timeout: PLAY_TIMEOUT_MS }),
+  play: (type, videoId, o) => api.call<Play>(playPath(type, videoId, o), { timeout: PLAY_TIMEOUT_MS, signal: o.signal }),
   askLink,
   renewLinks: (token, runtimeMs) =>
     api.call<{ token: string; linksExpireAt: number }>('/launcher/play/renew', { body: { token, runtimeMs } })
       .catch(e => Promise.reject(sessionError(e))),
-  audioLanguages: links =>
-    api.call<{ languages: (string[] | null)[] }>('/launcher/audio-languages', { body: { links: links.map(linkPath) }, timeout: api.TIMEOUT.slow })
+  audioLanguages: (links, o) =>
+    api.call<{ languages: (string[] | null)[]; seconds?: (number | null)[]; why?: (string | null)[] }>('/launcher/audio-languages',
+      { body: { links: links.map(linkPath), ...(o?.fresh ? { fresh: true } : {}) }, timeout: api.TIMEOUT.slow })
       .catch(e => Promise.reject(sessionError(e))),
   // (Nothing a screen shows changes: not marked changed.)
   sourceFailed: (id, addon, why, filename) =>

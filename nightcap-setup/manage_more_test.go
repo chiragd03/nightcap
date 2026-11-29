@@ -23,12 +23,12 @@ func TestOwnerOf(t *testing.T) {
 		case "/server/households.json":
 			w.Write([]byte(`{"server":"Home","households":[{"profiles":3,"devices":2},{"profiles":2,"devices":1}]}`))
 		case "/server/version.json":
-			w.Write([]byte(`{"version":"1.0","latest":"1.1","update":true,"aiostreams":{"version":"2.38.0","tested":"2.37.0","ok":false}}`))
+			w.Write([]byte(`{"version":"1.0","latest":"1.1","update":true}`))
 		}
 	}))
 	defer srv.Close()
 	o, err := ownerOf(srv.URL, "KEY1-KEY2", 5*time.Second)
-	if err != nil || o.households != 2 || o.profiles != 5 || o.devices != 3 || !o.update || o.latest != "1.1" || o.aioOK || o.aioTested != "2.37.0" {
+	if err != nil || o.households != 2 || o.profiles != 5 || o.devices != 3 || !o.update || o.latest != "1.1" {
 		t.Fatalf("%+v %v", o, err)
 	}
 	if _, err := ownerOf(srv.URL, "wrong", 5*time.Second); err == nil {
@@ -55,10 +55,10 @@ func TestServerScreenExtras(t *testing.T) {
 	if v := snapAt(t, m, "server-extras-waiting", 130, 44); !strings.Contains(v, "asking Google") || strings.Contains(v, "SECR-ETKE") {
 		t.Error("while waiting: no word, or the key on screen")
 	}
-	m, _ = m.Update(extras{dir: s.Dir, owner: &ownerInfo{households: 2, profiles: 5, devices: 3, version: "1.0", latest: "1.1", update: true, hasAIO: true, aioVersion: "2.37.0", aioTested: "2.37.0", aioOK: true},
+	m, _ = m.Update(extras{dir: s.Dir, owner: &ownerInfo{households: 2, profiles: 5, devices: 3, version: "1.0", latest: "1.1", update: true},
 		cost: &cloudCost{soFar: 0.21, month: 0.9, cpuPct: 28, sentGiB: 2.5}})
 	v := snapAt(t, m, "server-extras", 130, 44)
-	for _, want := range []string{"2 households · 5 profiles · 3 devices", "1.1 is out: Update", "v2.37.0", "the tested one", "$0.21 so far · ~$0.90 this month",
+	for _, want := range []string{"2 households · 5 profiles · 3 devices", "1.1 is out: Update", "$0.21 so far · ~$0.90 this month",
 		"Open owner page", "Show owner key", "Restart"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("doesn't show %q", want)

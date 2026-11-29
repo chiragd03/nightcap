@@ -1,0 +1,74 @@
+# A watch party relay at home (see PROTOCOL.md): the relay, and Cloudflare's tunnel for parties with
+# friends outside the home.
+#   1. Put the servers' keys (PARTY_HOST_KEYS: keyId:secret[,keyId:secret], written by the setup; the
+#      same key on your Nightcap server) in the file ./party-host-keys, readable by the container's user
+#      (uid 1000): never in this file or the environment.
+#   2. PARTY_RELAY_ID=<the setup's relay id> PARTY_NAME="Home relay" docker compose up -d
+#   3. docker compose logs tunnel   (its public https address)
+#
+# Two ports, so who's calling is never taken on someone's word:
+# - 8787 is published on your home network (PARTY_PORT to publish another): devices at home reach
+#   http://<this machine's IP>:8787. The relay counts each caller by the connection's own address there.
+#   (Docker Desktop on a Mac or Windows hands the relay every caller from one address, its own VM's: the
+#   whole home then shares one set of limits. Docker on Linux keeps each device's address.)
+# - 8788 is never published and listens on 127.0.0.1 only: the tunnel runs inside the relay's own network
+#   (network_mode below), so only it reaches that port, and there the relay believes the
+#   CF-Connecting-IP header the tunnel adds.
+#
+# The tunnel as written is a free quick tunnel: no Cloudflare account, but its address
+# (https://<words>.trycloudflare.com) changes every time it starts, which ends the parties on it and
+# means sharing the new address again. For an address that stays, use a named tunnel: create it in
+# Cloudflare's dashboard with its public hostname pointing at http://127.0.0.1:8788, then swap the tunnel's
+# command for the one below and pass TUNNEL_TOKEN. No tunnel at all (home network only): leave it out,
+#   docker compose up -d relay
+# After the relay restarts on its own (a crash, docker restart), restart the tunnel too, as it shares
+# the relay's network:  docker compose restart tunnel
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PARTY_PORT:-8787}:8787"
+    environment:
+      PORT: "8787"
+      TUNNEL_PORT: "8788"
+      TUNNEL_HOST: 127.0.0.1
+      PARTY_HOST_KEYS_FILE: /run/secrets/party_host_keys
+      PARTY_RELAY_ID: ${PARTY_RELAY_ID:?set PARTY_RELAY_ID to this relay's id from the setup}
+      # Shown to people choosing a relay (not your full name; up to 30 characters).
+      PARTY_NAME: ${PARTY_NAME:-}
+      # The rooms' limits (see PROTOCOL.md); unset: the default. A bad one stops the relay, saying which.
+      PARTY_MAX_PEOPLE: ${PARTY_MAX_PEOPLE:-}
+      PARTY_MAX_HOURS: ${PARTY_MAX_HOURS:-}
+      PARTY_MAX_HOURS_LIVE: ${PARTY_MAX_HOURS_LIVE:-}
+      PARTY_EMPTY_END_MINUTES: ${PARTY_EMPTY_END_MINUTES:-}
+      PARTY_AWAY_DROP_MINUTES: ${PARTY_AWAY_DROP_MINUTES:-}
+      PARTY_UNUSED_END_MINUTES: ${PARTY_UNUSED_END_MINUTES:-}
+      PARTIES_PER_HOUR: ${PARTIES_PER_HOUR:-}
+      PARTIES_PER_HOUR_PER_KEY: ${PARTIES_PER_HOUR_PER_KEY:-}
+      PARTIES_OPEN_MAX: ${PARTIES_OPEN_MAX:-}
+      PARTY_MAX_COMMANDS: ${PARTY_MAX_COMMANDS:-}
+      PARTY_MAX_STATUSES: ${PARTY_MAX_STATUSES:-}
+      PARTY_WRONG_CODES_PER_HOUR: ${PARTY_WRONG_CODES_PER_HOUR:-}
+    secrets:
+      - party_host_keys
+  tunnel:
+    image: cloudflare/cloudflared:2026.10.0@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07
+    restart: unless-stopped
+    # (In the relay's own network: it reaches the relay's 127.0.0.1, and nothing else on compose's network can.)
+    network_mode: "service:relay"
+    command: tunnel --no-autoupdate --url http://127.0.0.1:8788
+    # A named tunnel instead (its address stays):
+    # command: tunnel --no-autoupdate run
+    # environment:
+    #   TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN to the named tunnel's token}
+    # (It lives in the relay's network, so a new relay container leaves it cut off: compose restarts it
+    # with the relay. A relay restarted outside compose (docker restart, or Docker's own restart after a
+    # crash) needs the tunnel restarted too:  docker compose restart tunnel)
+    depends_on:
+      relay:
+        condition: service_started
+        restart: true
+secrets:
+  party_host_keys:
+    file: ./party-host-keys

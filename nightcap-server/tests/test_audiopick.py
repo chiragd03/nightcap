@@ -76,5 +76,43 @@ class WantFirst(unittest.TestCase):
         self.assertEqual(meets_want({"languages": ["hi"]}, None, "en"), 0)
 
 
+class VersionCheck(unittest.TestCase):
+    """A version about to be switched to for a picked language: read afresh, and why not when it can't be."""
+
+    LINK = "https://srv/s/" + "a" * 20 + "/{}"
+
+    def check(self, *outcomes):
+        from nightcap import filetracks, playlinks
+        calls = []
+
+        def reader(token, n, account, seconds, fresh=False):
+            calls.append(fresh)
+            outcome = outcomes[n]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with mock.patch.object(playlinks, "reader", side_effect=reader), \
+                mock.patch.object(filetracks, "file_info", side_effect=lambda read: read):
+            links = [self.LINK.format(i) for i in range(len(outcomes))]
+            answer = api.audio_languages(api.AudioCheck(links=links, fresh=True), {"account_id": 7})
+        self.assertTrue(all(calls), "every link is followed afresh when asked")
+        import json
+        return json.loads(answer.body)
+
+    def test_read_ones_say_their_languages_and_length(self):
+        out = self.check({"audio": ["hi", "en"], "seconds": 1400})
+        self.assertEqual(out, {"languages": [["hi", "en"]], "seconds": [1400], "why": [None]})
+
+    def test_each_kind_of_failure_is_said(self):
+        from nightcap import playlinks
+        out = self.check(playlinks.Busy(), playlinks.Preparing(), playlinks.Gone(), {"audio": None, "seconds": None})
+        self.assertEqual(out["why"], ["busy", "preparing", "gone", "unreadable"])
+        self.assertEqual(out["languages"], [None] * 4)
+        self.assertEqual(self.check(playlinks.Refused(), playlinks.Unavailable(), playlinks.Expired())["why"],
+                         ["refused", "unreadable", "expired"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

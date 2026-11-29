@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Watch party: two people (drawn for Nightcap, in the light line weight of the other menu icons). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="22dp"
+    android:height="22dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="12"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M96,52a40,40 0,1 0,0.1 0ZM28,204a68,68 0,0 1,136 0M172,68a32,32 0,1 1,-0.1 0M164,140a60,60 0,0 1,68 56" />
+</vector>

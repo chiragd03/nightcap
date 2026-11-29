@@ -144,7 +144,7 @@ func TestComposeServices(t *testing.T) {
 	dir := t.TempDir()
 	b := makeBundle(samplePlan("docker", "home", true), false)
 	_ = os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(b.compose()), 0o644)
-	if got := strings.Join(composeServices(dir), " "); got != "db aiostreams server" {
+	if got := strings.Join(composeServices(dir), " "); got != "db server" {
 		t.Errorf("services: %q", got)
 	}
 }

@@ -1,0 +1,20 @@
+/* "Households on this browser": a row of glass pills under Who's watching (and the join screen). */
+.hh { margin-top: 40px; display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 100%; }
+.hh-title { color: var(--muted); }
+.hh-list { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.hh-item { display: inline-flex; align-items: center; border-radius: 999px; background: rgba(238, 241, 247, 0.08); }
+.hh-item.on { background: rgba(238, 241, 247, 0.16); box-shadow: inset 0 0 0 1px rgba(238, 241, 247, 0.35); }
+.hh-pick { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px 0 16px; border: 0; border-radius: 999px;
+  background: none; color: var(--text); font: 600 14px 'Hanken', system-ui, sans-serif; cursor: pointer; }
+.hh-pick small { color: var(--muted); font-weight: 500; font-size: 12px; }
+.hh-item.on .hh-pick { cursor: default; }
+.hh-add { background: rgba(238, 241, 247, 0.05); box-shadow: inset 0 0 0 1px rgba(238, 241, 247, 0.18); }
+.hh-x { width: 32px; height: 32px; margin-right: 4px; border: 0; border-radius: 50%; background: none; color: var(--muted); cursor: pointer;
+  display: grid; place-items: center; }
+.hh-pick:hover:not(:disabled), .hh-x:hover:not(:disabled), .hh-pick:focus-visible, .hh-x:focus-visible { background: rgba(238, 241, 247, 0.14); outline: none; color: var(--text); }
+.hh-ask { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; max-width: 560px; text-align: center;
+  color: var(--text); font: 500 14px 'Hanken', system-ui, sans-serif; }
+.hh-btn { height: 36px; padding: 0 16px; border: 0; border-radius: 999px; background: rgba(238, 241, 247, 0.12); color: var(--text);
+  font: 600 14px 'Hanken', system-ui, sans-serif; cursor: pointer; }
+.hh-btn.danger { background: #B4433A; }
+@media (max-width: 600px) { .hh { margin-top: 28px; } .hh-pick { height: 36px; } }

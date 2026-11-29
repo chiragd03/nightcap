@@ -8,3 +8,12 @@ class NotFound(LookupError):
 
 class Forbidden(PermissionError):
     """403: this profile may not do that."""
+
+
+class Unavailable(RuntimeError):
+    """503: not now (the server is still starting, say): the same again later may work. [reason]: a word
+    for the apps to tell one kind from another by ("reason" in the answer)."""
+
+    def __init__(self, message, reason=None):
+        super().__init__(message)
+        self.reason = reason

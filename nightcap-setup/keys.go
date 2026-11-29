@@ -11,14 +11,12 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// The keys: TMDB's (required; checked live), whether Nightcap runs its own AIOStreams, and the
-// two made for the server: the owner key (to sign in to the owner page) and the secrets key
+// The keys: TMDB's (required; checked live), and the two made for the server: the owner key (to sign in to the owner page) and the secrets key
 // (households' saved keys are locked with it in the database). An AI key isn't asked for here:
-// each household sets its own in the web app.
+// each household sets its own in the web app; and streams come from each household's own add-ons.
 
 type keysPlan struct {
 	tmdb       string
-	ownAIO     bool
 	ownerKey   string
 	secretsKey string
 }
@@ -58,12 +56,10 @@ func checkTMDB(key string) tmdbChecked {
 	return tmdbChecked{key: key, why: fmt.Sprintf("TMDB answered %d. Try again in a moment.", resp.StatusCode)}
 }
 
-// The keys, one question a screen: TMDB's key (checked live; on to the next once it works), then
-// whether to include a stream finder. The owner and secrets keys are made here and shown at the end.
+// The keys: TMDB's key (checked live; on to the next once it works). The owner and secrets keys
+// are made here and shown at the end.
 type keysScreen struct {
-	stage    int // 0: TMDB's key; 1: the stream finder
 	form     form
-	aio      choices
 	checking bool
 	checked  string // the key last found to work
 	unreach  string // the key TMDB couldn't be asked about (Enter again uses it)
@@ -78,10 +74,6 @@ func newKeysScreen() keysScreen {
 	s.form.fields = []*field{newText("TMDB key", "", "", "paste your key", true)}
 	s.form.fields[tmdbField].input.Focus()
 	s.form.fields[tmdbField].status = "Free: themoviedb.org → Settings → API"
-	s.aio = choices{opts: []option{
-		{value: "own", title: "Yes, include one", badge: "Recommended", desc: "It finds something to play for every title.\nAIOStreams, next to Nightcap"},
-		{value: "none", title: "No", desc: "Each household adds its own later, in the web app."},
-	}}
 	return s
 }
 
@@ -96,19 +88,10 @@ func ownerKey() string {
 	return strings.Join(groups, "-")
 }
 
-// ready: the key works (and it's on to the stream finder).
+// ready: the key works (and it's on to the next screen).
 func (s keysScreen) ready() bool {
 	t := s.form.fields[tmdbField].value()
 	return t != "" && t == s.checked
-}
-
-// back goes from the stream finder to the key; false on the key.
-func (s *keysScreen) back() bool {
-	if s.stage == 1 {
-		s.stage = 0
-		return true
-	}
-	return false
 }
 
 func (s *keysScreen) check() tea.Cmd {
@@ -117,7 +100,7 @@ func (s *keysScreen) check() tea.Cmd {
 		return nil
 	}
 	if t == s.unreach { // (Enter again: used as it is, unchecked)
-		s.checked, s.stage = t, 1
+		s.checked = t
 		return nil
 	}
 	s.checking = true
@@ -126,7 +109,7 @@ func (s *keysScreen) check() tea.Cmd {
 	return func() tea.Msg { return checkTMDB(t) }
 }
 
-// checkedMsg takes TMDB's answer: a key that works goes on to the stream finder.
+// checkedMsg takes TMDB's answer: a key that works goes on to the next screen.
 func (s *keysScreen) checkedMsg(m tmdbChecked) {
 	s.checking = false
 	f := s.form.fields[tmdbField]
@@ -136,7 +119,6 @@ func (s *keysScreen) checkedMsg(m tmdbChecked) {
 	if m.ok {
 		s.checked = m.key
 		f.status, f.statusKind = "works", 1
-		s.stage = 1
 	} else if m.net {
 		s.unreach = m.key
 		f.status, f.statusKind = m.why, -1
@@ -146,20 +128,13 @@ func (s *keysScreen) checkedMsg(m tmdbChecked) {
 }
 
 func (s keysScreen) plan() keysPlan {
-	o, _ := s.aio.chosen()
-	return keysPlan{tmdb: s.checked, ownAIO: o.value == "own", ownerKey: s.owner, secretsKey: s.secrets}
+	return keysPlan{tmdb: s.checked, ownerKey: s.owner, secretsKey: s.secrets}
 }
 
 func (s keysScreen) View(width int) string {
-	if s.stage == 1 {
-		return heading("Include a stream finder?", "Without one, nothing plays until a household adds its own.") + s.aio.view(width)
-	}
 	return heading("Paste your TMDB key", "Nightcap gets posters and details from it.") + s.form.fields[tmdbField].alone(width)
 }
 
 func (s keysScreen) keys() []key {
-	if s.stage == 1 {
-		return []key{{"↑↓", "choose"}, {"enter", "select"}, {"esc", "back"}, {"q", "quit"}}
-	}
 	return []key{{"enter", "check the key"}, {"esc", "back"}, {"ctrl+c", "quit"}}
 }

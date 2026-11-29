@@ -173,7 +173,9 @@ export const backTo = (url: string, status: string) => handOff({ to: url, status
 export function registerKeys() {
   const input = window.tizen?.tvinputdevice
   if (!input) return
-  const want = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackPrevious', 'MediaTrackNext', 'ChannelUp', 'ChannelDown']
+  // (The number keys too: a watch party's code is typed with them.)
+  const want = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'MediaTrackPrevious', 'MediaTrackNext', 'ChannelUp', 'ChannelDown',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
   const supported = new Set(input.getSupportedKeys().map(k => k.name))
   for (const name of want) if (supported.has(name)) { try { input.registerKey(name) } catch { /* not on this model */ } }
 }

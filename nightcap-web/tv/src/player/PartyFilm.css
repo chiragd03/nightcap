@@ -1,0 +1,153 @@
+/* The watch party over its film, as the Android TV's (1rem = 1dp): the strip (pill_bg_round), the toasts
+   (party_toast), the 3-2-1 card (player_glass, 460 wide), the panel top right (380 wide). Chromium 68: no
+   flex gap, no inset, no backdrop-filter. */
+
+/* The strip: dark glass over the video, a white pill when focused. */
+.pf-strip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 40rem;
+  margin-left: 16rem;
+  padding: 0 16rem 0 7rem;
+  border: 0;
+  border-radius: 22rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.7), rgba(12, 17, 28, 0.65));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+  color: var(--text);
+  font: 600 11rem/1 'Hanken', sans-serif;
+  white-space: nowrap;
+}
+.pf-strip:focus { outline: none; background: rgba(255, 255, 255, 0.96); box-shadow: none; color: var(--ink); }
+.pf-strip b { margin-left: 10rem; font-size: 11.5rem; font-weight: 700; }
+.pf-strip-status { display: flex; align-items: center; margin-left: 10rem; }
+.pf-strip-status svg { margin-right: 6rem; }
+.pf-strip .lamp, .pf-badge .lamp { color: var(--lamp); }
+.pf-strip:focus .lamp { color: #b07a10; }
+.pf-faces { display: flex; }
+.pf-faces .pf-face + .pf-face { margin-left: -8rem; }
+
+/* A face: the avatar on its coloured disc; ringed, it stands apart from the faces beside it. */
+.pf-face { display: flex; flex: none; align-items: center; justify-content: center; border-radius: 50%; }
+.pf-face img { width: 66%; height: 66%; }
+.pf-face.ring { box-shadow: 0 0 0 2rem #1a2130; }
+.pf-strip:focus .pf-face.ring { box-shadow: 0 0 0 2rem #f5f7fa; }
+
+/* The toasts, top left: at most three, each fading after 4 s; your own pace stays on top. */
+.pf-toasts { position: absolute; top: 28rem; left: 56rem; z-index: 6; display: flex; flex-direction: column; align-items: flex-start; pointer-events: none; }
+.pf-toast {
+  display: flex;
+  align-items: center;
+  margin-bottom: 8rem;
+  padding: 7rem 14rem;
+  border-radius: 20rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+  color: var(--text);
+  font-size: 11rem;
+  font-weight: 500;
+  white-space: nowrap;
+  animation: pf-toast 4600ms both;
+}
+.pf-toast.with-face { padding-left: 8rem; }
+.pf-toast.with-face .pf-face { margin-right: 10rem; }
+.pf-toast b { font-weight: 700; }
+@keyframes pf-toast { 0% { opacity: 0; } 4.35% { opacity: 1; } 91.3% { opacity: 1; } 100% { opacity: 0; } }
+.pf-badge { padding: 9rem 9rem 9rem 14rem; animation: none; color: var(--lamp); }
+.pf-badge-text { margin-left: 10rem; color: var(--text); font-weight: 600; }
+.pf-badge-text.lamp { margin-left: 12rem; }
+.pf-chip { padding: 4rem 10rem; border-radius: 14rem; background: rgba(255, 255, 255, 0.14); color: var(--text); font-size: 10rem; font-weight: 700; }
+.pf-badge .pf-chip { margin-left: 12rem; }
+
+/* The 3-2-1: the picture dimmed, a glass card in the middle. */
+.pf-card-dim { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 30; display: flex; align-items: center; justify-content: center; background: rgba(5, 7, 12, 0.62); animation: pf-fade 250ms both; }
+@keyframes pf-fade { from { opacity: 0; } }
+.pf-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 460rem;
+  padding: 26rem 30rem 24rem;
+  box-sizing: border-box;
+  border-radius: 24rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+}
+.pf-eyebrow { color: var(--muted); font-size: 8.5rem; font-weight: 700; letter-spacing: 0.16em; white-space: pre; }
+.pf-eyebrow.lamp { color: var(--lamp); }
+.pf-card-faces { display: flex; align-items: center; margin-top: 16rem; }
+.pf-card-seat { position: relative; display: flex; align-items: center; justify-content: center; width: 62rem; height: 62rem; margin: 0 3rem; }
+.pf-card-seat.small { width: 50rem; height: 50rem; }
+.pf-card-ring { position: absolute; top: 0; right: 0; bottom: 0; left: 0; border: 3rem solid rgba(255, 255, 255, 0.1); border-top-color: rgba(238, 241, 247, 0.9); border-radius: 50%; animation: pf-spin 1.2s linear infinite; }
+.pf-card-ring.ok { border-color: #7edfa3; animation: none; }
+@keyframes pf-spin { to { transform: rotate(360deg); } }
+.pf-more { margin-left: 6rem; color: #b4bccb; font-size: 14rem; font-weight: 700; }
+.pf-card-ready { margin: 14rem 0 0; color: #b4bccb; font-size: 12rem; font-weight: 600; white-space: pre; }
+.pf-card-rule { align-self: stretch; height: 1rem; margin-top: 16rem; background: rgba(255, 255, 255, 0.1); }
+.pf-card-number { margin: 10rem 0 0; font: 800 110rem/1 'Big Shoulders', sans-serif; animation: pf-pop 260ms both; }
+@keyframes pf-pop { from { opacity: 0.3; transform: scale(1.25); } }
+.pf-card-foot { margin: 14rem 0 0; font-size: 13rem; font-weight: 600; }
+
+/* The panel, top right: grows from its corner (180 ms). */
+.pf-panel {
+  position: absolute;
+  top: 24rem;
+  right: 56rem;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: 380rem;
+  padding: 18rem 18rem 16rem;
+  box-sizing: border-box;
+  border-radius: 24rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+  transform-origin: top right;
+  animation: pf-grow 180ms cubic-bezier(0, 0, 0.2, 1) both;
+}
+@keyframes pf-grow { from { opacity: 0; transform: scale(0.94); } }
+.pf-spot { position: absolute; top: 0; left: 0; width: 1rem; height: 1rem; padding: 0; border: 0; background: none; opacity: 0; }
+.pf-count { margin: 6rem 0 0; font: 800 28rem/1 'Big Shoulders', sans-serif; }
+.pf-catch {
+  display: flex;
+  align-items: center;
+  margin-top: 12rem;
+  padding: 10rem 10rem 10rem 14rem;
+  border-radius: 20rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+}
+.pf-catch-words { flex: 1; min-width: 0; }
+.pf-catch-words p { margin: 0; font-size: 12rem; font-weight: 600; }
+.pf-catch-words small { color: var(--muted); font-size: 10rem; font-weight: 500; }
+.pf-catch .pf-pill { height: 32rem; }
+.pf-people { margin-top: 6rem; }
+.pf-people-row { display: flex; margin-top: 8rem; }
+.pf-person { display: flex; flex: 1; align-items: center; min-width: 0; }
+.pf-person-words { min-width: 0; margin-left: 8rem; }
+.pf-person-words p, .pf-person-words small { display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.pf-person-words p { font-size: 11rem; font-weight: 600; }
+.pf-person-words small { font-size: 10rem; font-weight: 600; }
+.pf-panel .muted { color: var(--muted); }
+.pf-rule { height: 1rem; margin-top: 12rem; background: rgba(255, 255, 255, 0.08); }
+.pf-nudge-head { margin: 12rem 0 0; font-size: 11rem; font-weight: 600; white-space: pre; }
+.pf-nudges { display: flex; align-items: center; margin-top: 7rem; }
+.pf-nudges > * + * { margin-left: 6rem; }
+.pf-nudge-now { display: flex; align-items: center; height: 28rem; padding: 0 12rem; box-sizing: border-box; font-size: 10.5rem; font-weight: 600; }
+.pf-nudges .pf-pill { height: 28rem; }
+.pf-leave { display: flex; align-items: center; margin-top: 14rem; }
+.pf-leave .pf-pill { height: 30rem; }
+.pf-leave small { margin-left: 10rem; font-size: 10rem; font-weight: 500; }
+/* A pill in the panel: glass, white when focused (pill_bg). */
+.pf-pill {
+  padding: 0 12rem;
+  border: 0;
+  border-radius: 15rem;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.043));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.14);
+  color: var(--text);
+  font: 700 10.5rem/1 'Hanken', sans-serif;
+  white-space: nowrap;
+}
+.pf-pill:focus { outline: none; background: rgba(255, 255, 255, 0.96); box-shadow: none; color: var(--ink); }
+body.asleep .pf-card-ring { animation-play-state: paused; }

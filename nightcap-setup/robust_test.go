@@ -38,11 +38,11 @@ func TestTMDBUnreachable(t *testing.T) {
 	m := toKeysScreen(t, "docker", true)
 	m = press(m, "somekey", "enter")
 	m, _ = m.Update(tmdbChecked{key: "somekey", why: "Couldn't reach TMDB from this computer. Press Enter again to use it anyway.", net: true})
-	if a := m.(app); a.keys.stage != 0 {
+	if a := m.(app); a.screen != keysScreenID {
 		t.Fatal("went on without asking")
 	}
 	m = press(m, "enter")
-	if a := m.(app); a.keys.stage != 1 || a.keys.checked != "somekey" {
+	if a := m.(app); a.screen != settingsScreenID || a.plan.keys.tmdb != "somekey" {
 		t.Error("Enter again didn't use it")
 	}
 }

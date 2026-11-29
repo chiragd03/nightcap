@@ -17,7 +17,6 @@ func TestRealPluginDocker(t *testing.T) {
 	}
 	t.Setenv("NIGHTCAP_SETUP_HOME", t.TempDir())
 	p := samplePlan("docker", "home", true)
-	p.keys.ownAIO = false // (lighter: no stream finder for this)
 	p.settings.name = "Plugin Test"
 	p.db.docker.port = 55488
 	d := newDeployer(p)
@@ -124,7 +123,6 @@ func TestRealPluginKube(t *testing.T) {
 	}
 	t.Setenv("NIGHTCAP_SETUP_HOME", t.TempDir())
 	p := samplePlan("kubernetes", "home", true)
-	p.keys.ownAIO = false
 	p.settings.name = "Plugin Kube Test"
 	p.kube = kubePlan{context: os.Getenv("NIGHTCAP_REAL_KUBE_CONTEXT"), namespace: ns, newNamespace: true, nodeIP: os.Getenv("NIGHTCAP_REAL_KUBE_NODE")}
 	d := newDeployer(p)

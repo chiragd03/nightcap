@@ -6,6 +6,9 @@ if (!('globalThis' in g)) g.globalThis = g
 if (typeof queueMicrotask !== 'function') {
   g.queueMicrotask = (cb: () => void) => { Promise.resolve().then(cb) }
 }
+// Object.hasOwn: Chrome 93.
+const Obj = Object as unknown as Record<string, unknown>
+if (typeof Obj.hasOwn !== 'function') Obj.hasOwn = (o: object, k: PropertyKey) => Object.prototype.hasOwnProperty.call(o, k)
 const P = Promise as unknown as Record<string, unknown>
 if (!P.allSettled) {
   P.allSettled = (items: Iterable<unknown>) => Promise.all(Array.from(items, p => Promise.resolve(p).then(

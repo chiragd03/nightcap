@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -71,6 +72,14 @@ class WatchActivity : TvActivity() {
         /** The server's key for the file, and whether this household saw it gone lately: once in a day
          *  (seen: last in its group) or twice, 30 min apart (dead: after everything else). */
         val key: String? = null, val seen: Boolean = false, val dead: Boolean = false,
+        /** For finding the same file as a watch party's host: its size in bytes (and whether that's the
+         *  file's own count), and its torrent id. */
+        val size: Long = 0, val sizeExact: Boolean = false, val infoHash: String? = null,
+        /** How long its file runs, as the server read it (0: not read): a party's version is told by it. */
+        val seconds: Long = 0,
+        /** What the viewer wants, by the server's one rule (playable, the wanted audio language and quality):
+         *  one that comes later is switched to when the one playing isn't ([maybeSwitch]). */
+        val match: Boolean = false,
     ) {
         /** A file that seems not to be this one (another episode, or far from its length). */
         val suspect get() = otherEpisode != null || otherLength != null
@@ -127,6 +136,8 @@ class WatchActivity : TvActivity() {
         vlcThread.execute {
             runCatching(block).onFailure { Log.w(TAG, "A player call failed", it) }
             if (switch) handler.post { switching-- }
+            // (Once the call has run: the round button shows what the player is now doing.)
+            handler.post { syncPlayIcon() }
         }
     }
 
@@ -141,6 +152,8 @@ class WatchActivity : TvActivity() {
     /** Asking for every source (and waiting for the next episode's early ask): up to a minute and a half,
      *  so on its own thread, never holding up subtitles, saves or the episode list on [io]. */
     private val moreIo = Executors.newSingleThreadExecutor()
+    /** Asking the server again while add-ons are still answering (its own thread: never behind a look for more). */
+    private val againIo = Executors.newSingleThreadExecutor()
     private val prefs by lazy { PlayerPrefs.of(this) }
 
     private lateinit var type: String
@@ -213,6 +226,14 @@ class WatchActivity : TvActivity() {
 
     private val hideControls = Runnable { setControls(false) }
     private val commitScrub = Runnable {
+        // In a party: the host's jump moves everyone; a member may only go back.
+        val to = scrubTo
+        if (to != null && inParty && party?.seek(to) == false) {
+            scrubTo = null
+            drawTimeline(time())
+            scheduleHide()
+            return@Runnable
+        }
         scrubTo?.let {
             vlcDo { player.setTime(it) }
             lastGood = it
@@ -223,6 +244,41 @@ class WatchActivity : TvActivity() {
     }
     private val rescueToken = PlayerRescue.newToken()
     private val rescues by lazy { intent.getIntExtra(EXTRA_RESCUES, 0) }
+
+    /** In a watch party (opened from one): the party's timeline drives play, pause and jumps. */
+    private var party: PartyPlayer? = null
+    private val inParty get() = party?.inParty == true
+    /** This player is the party's (others are told about the party, not taken to it). */
+    val withParty get() = inParty
+    /** This player was opened for a party (still on or not): it says the party's end itself. */
+    val hadParty get() = party != null
+    private var partyFurthest = 0L
+    /** The party's strip on the title line and its toasts, top left (in a party only). */
+    private var partyOverlay: PartyOverlay? = null
+    private val partyControls = object : PartyPlayer.Controls {
+        override fun timeMs() = time()
+        override fun lengthMs() = len()
+        override fun isPlaying() = !released && player.isPlaying
+        override fun buffering() = rebuffering
+        override fun play() = vlcDo { player.play() }
+        override fun pause() = vlcDo { player.pause() }
+        override fun seekTo(ms: Long) {
+            if (!seekable()) return
+            vlcDo { player.setTime(ms) }
+            lastGood = ms
+            shownTime = ms
+        }
+        override fun setRate(rate: Float) = vlcDo { player.rate = rate }
+        override fun setMuted(muted: Boolean) = vlcDo { player.volume = if (muted) 0 else 100 }
+        override fun note(text: String) = partyOverlay?.note(text) ?: showNote(text, 4_000L)
+        override fun title(): JSONObject = JSONObject().put("kind", "vod").put("id", videoId).put("type", type)
+            .put("name", intent.getStringExtra(EXTRA_NAME).orEmpty()).put("episode", intent.getStringExtra(EXTRA_EPISODE))
+            .put("art", intent.getStringExtra(EXTRA_ART))
+        override fun otherTitle() {
+            if (!isFinishing) finish()
+        }
+        // (The party's version is kept from Start on: nothing changes here when another TV's file does.)
+    }
 
     private val saveEvery = object : Runnable {
         override fun run() {
@@ -237,7 +293,9 @@ class WatchActivity : TvActivity() {
     private class Before(val index: Int, val at: Long, val want: String? = null, val language: String? = null,
                          val heard: String? = null, val quality: String? = null, val wasQuality: String? = null,
                          /** The quality pick before (null: Auto), restored on the way back. */
-                         val qualityWant: String? = null)
+                         val qualityWant: String? = null,
+                         /** Switched to by the player itself (the wanted version came late): back quietly. */
+                         val auto: Boolean = false)
     private var before: Before? = null
     /** Set while going back to [Before]: what to say once it plays again (plainly, the film playing on). */
     private var wentBack: String? = null
@@ -266,6 +324,10 @@ class WatchActivity : TvActivity() {
         this.videoId = videoId
         source = PlaySource.from(intent)
         // The viewer's picks from the episode before (or the player before a crash).
+        // (Opened from a watch party that's still on: the party drives it.)
+        if (intent.getBooleanExtra(EXTRA_PARTY, false) && Party.state?.ended == null && Party.state != null) {
+            party = PartyPlayer(partyControls).also { it.begin() }
+        }
         pickState = intent.getStringExtra(EXTRA_AUDIO_PICK)
         subsPick = intent.getStringExtra(EXTRA_SUBS)
         audioWant = pickState?.takeIf { it.isNotEmpty() }
@@ -311,8 +373,19 @@ class WatchActivity : TvActivity() {
         findViewById<View>(R.id.chipSubtitles).setOnClickListener { showSubtitles() }
         findViewById<View>(R.id.chipQuality).setOnClickListener { showQuality() }
         findViewById<View>(R.id.chipPicture).setOnClickListener { showPicture() }
+        val strip = findViewById<LinearLayout>(R.id.partyStrip)
+        // (In a party only: a party starts from a title's page, never from the player.)
+        partyOverlay = PartyOverlay(this, strip, findViewById(R.id.partyToasts), { party }).also { it.start() }
+        strip.setOnClickListener { if (inParty) showParty() }
+        strip.setOnKeyListener { _, keyCode, event ->
+            // (Down: back to the timeline it came up from.)
+            if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN) timeline.requestFocus()
+            true
+        }
         findViewById<View>(R.id.chipEpisodes).apply {
-            visibility = if (type == "series" && videoId.count { it == ':' } == 2) View.VISIBLE else View.GONE
+            // (In a party only the host picks what's on.)
+            visibility = if (type == "series" && videoId.count { it == ':' } == 2 && !(inParty && party?.host != true)) View.VISIBLE else View.GONE
             setOnClickListener { showEpisodes() }
         }
         // Skipping ahead mid-episode: this one keeps its place (it isn't marked watched).
@@ -341,11 +414,16 @@ class WatchActivity : TvActivity() {
 
     private fun load() = io.execute {
         // The release the previous episode played, so a season keeps the same quality and audio.
-        // (A reload after the links expired asks for every source again when this play had them all.)
-        val path = playPath(type, videoId, intent.getStringExtra(EXTRA_BINGE), pickState) +
-            if (carryOn != null && askedMore) "&more=1" else ""
-        // Fetched while the last episode was ending, if it was; otherwise asked for now.
-        // (A reload after the links expired is this episode's own: the next one's early ask stays.)
+        // (A reload after the links expired asks for every source again when this play had them all. A
+        // party's player asks for every add-on's (all=1), as the party's check did: the party's file is
+        // there even when it came from a slower add-on.)
+        val path = playPath(type, videoId, intent.getStringExtra(EXTRA_BINGE), pickState) + when {
+            carryOn != null && askedMore -> "&more=1"
+            inParty -> "&all=1"
+            else -> ""
+        }
+        // Fetched while the last episode was ending, or by the party's room, if it was; otherwise asked
+        // for now. (A reload after the links expired is this episode's own: the next one's early ask stays.)
         val taken = if (carryOn == null) NextUp.take(path) else null
         val result = taken?.let { Result.success(it.answer) } ?: runCatching { fetchPlay(path) }
         handler.post {
@@ -362,6 +440,10 @@ class WatchActivity : TvActivity() {
             }
             streams = parseStreams(json)
             answeredAt = System.currentTimeMillis()
+            // (The file the party's room found, from this same answer: tried first.)
+            if (inParty) partyFirst = intent.getStringExtra(EXTRA_PARTY_LINK)?.let { link ->
+                streams.indexOfFirst { (it.youtube ?: it.url) == link }.takeIf { it >= 0 }?.let(::keyAt)
+            }
             // (A fresh answer while it's looking for more keeps the row's state; the look's answer replaces it.)
             if (more != MoreSources.LOOKING) more = if (json.optBoolean("moreSources")) MoreSources.OFFERED else MoreSources.NONE
             // Every source was already being asked for, ahead of time, with this episode: merged when it comes.
@@ -387,6 +469,7 @@ class WatchActivity : TvActivity() {
             }
             resumeAt = json.optLong("resume")
             linksExpireAt = json.optLong("linksExpireAt")
+            gathering(json)
             expectedMs = json.optLong("runtimeMs")
             notice = json.text("notice")
             // The profile's audio language (the server's, as it ranked by it), then the title's own: what
@@ -399,13 +482,16 @@ class WatchActivity : TvActivity() {
                 pickState = saved
                 audioWant = saved
             }
+            // (In a party everyone hears the party's language, whatever this home usually picks; not kept
+            // as this title's pick.)
+            if (inParty) partyPick()?.language?.takeIf { it.isNotEmpty() }?.let { audioWant = it }
             myRating = if (json.isNull("myRating")) null else json.optInt("myRating")
             asked = json.optJSONArray("asked")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }.orEmpty()
             finishedEpisodes = json.optInt("finishedEpisodes")
             nextEpisode = json.optJSONObject("next")?.let {
                 runCatching { NextEpisode(it.getString("id"), "${it.optString("episode")}  ·  ${it.optString("name")}", it.text("thumbnail")) }.getOrNull()
             }
-            findViewById<View>(R.id.chipNext).visibility = if (nextEpisode != null) View.VISIBLE else View.GONE
+            findViewById<View>(R.id.chipNext).visibility = if (nextEpisode != null && !inParty) View.VISIBLE else View.GONE
             // New links after the old ones expired: the same source again (or the one in its place), from where it was.
             carryOn?.let { (key, index, at) ->
                 carryOn = null
@@ -414,14 +500,22 @@ class WatchActivity : TvActivity() {
                 val same = keys.indexOf(key).takeIf { it >= 0 } ?: nextToTry()
                 if (same >= 0) return@post play(same, at)
             }
-            if (streams.isEmpty()) return@post nothingToPlay()
+            startPlaying()
+        }
+    }
+
+    /** The answer's first file played (or, while add-ons are still answering and nothing can play yet, the
+     *  loading screen kept, and played when one comes: see answerCame). */
+    private fun startPlaying() {
+        run {
+            if (streams.isEmpty()) return nothingToPlay()
             // Only files for other episodes turned up: say so here rather than play the wrong one
             // (Back leaves; one can still be picked from the Source list once something plays).
             // Back after a crash: the files it had tried aren't tried again; the one that was playing, first.
             intent.getStringExtra(EXTRA_RESCUE_TRIED)?.split('\n')?.filter { it.isNotEmpty() }?.let { tried += it }
             preparing = Preparing.key(videoId)
             val first = nextToTry(intent.getStringExtra(EXTRA_RESCUE_FIRST) ?: preparing)
-            if (first < 0) return@post nothingToPlay()
+            if (first < 0) return nothingToPlay()
             // The wanted language isn't among these files: more are asked for straight away.
             audioWant?.let { want -> if (wantMissing != want && streams.indices.none { speaks(it, want) }) lookForMoreQuietly {
                 if (more == MoreSources.NONE && streams.indices.none { speaks(it, want) }) wantMissing = want
@@ -429,8 +523,183 @@ class WatchActivity : TvActivity() {
             // Back after the player crashed: carry on from the source it got to.
             // (A file asked for first, after a crash or one being prepared, is kept.)
             val asked = intent.getStringExtra(EXTRA_RESCUE_FIRST) ?: preparing
-            play((if (asked == null) deadWantInstead(first) else null) ?: first, resumeAt)
+            // (In a party the host's file comes before a language swap.)
+            play((if (asked == null && !inParty) deadWantInstead(first) else null) ?: first, (if (inParty) party?.openAt() else null) ?: resumeAt)
         }
+    }
+
+    // ---------- Add-ons still answering ----------
+
+    /** How many of the household's add-ons were still answering at the last answer: asked again (the server
+     *  holds the ask until one more has answered) until none is. */
+    private var pending = 0
+    /** The play's links' token (the same for every answer of this play: the links keep their numbers). */
+    private var linksToken: String? = null
+    private var switchWithinMs = 0L
+    private var switchLengthDiffMs = 0L
+    /** The last this much of an episode (a percent of its length, the server's) the next one is looked up in. */
+    private var nextLookupPercent = 0
+    /** When the first picture showed (the switch window runs from it). */
+    private var firstPictureAt = 0L
+    /** The viewer picked something by hand this play (a track, a quality, a version): never switched for them. */
+    private var handPicked = false
+    /** Nothing could play yet, add-ons still answering: the next answer's files are tried. */
+    private var waitingForMore = false
+    private var asking = false
+    private var againFailed = 0
+    /** "Hindi not found yet" was said this play (and, should it never come, that it wasn't found). */
+    private var notFoundSaid: String? = null
+    private var notFoundEnded = false
+
+    /** Reads what an answer says about add-ons still answering, and keeps asking while some are. */
+    private fun gathering(json: JSONObject) {
+        pending = json.optInt("pending")
+        json.text("linksToken")?.let { linksToken = it }
+        json.optLong("switchWithinMs").takeIf { it > 0 }?.let { switchWithinMs = it }
+        json.optLong("switchLengthDiffMs").takeIf { it > 0 }?.let { switchLengthDiffMs = it }
+        json.optInt("nextLookupPercent").takeIf { it > 0 }?.let { nextLookupPercent = it }
+        json.optInt("audioPickSwitches").takeIf { it > 0 }?.let { huntSwitches = it }
+        json.optInt("audioPickChecks").takeIf { it > 0 }?.let { huntChecks = it }
+        json.optLong("audioPickMs").takeIf { it > 0 }?.let { huntMs = it }
+        askAgain()
+    }
+
+    private fun askAgain() {
+        if (asking || pending <= 0 || isFinishing || leaving) return
+        val token = linksToken ?: return
+        asking = true
+        val path = playPath(type, videoId, intent.getStringExtra(EXTRA_BINGE), pickState) +
+            (if (inParty) "&all=1" else "") + "&again=" + Uri.encode(token) + "&pending=$pending"
+        againIo.execute {
+            val json = runCatching { fetchPlay(path) }.onFailure { Log.w(TAG, "Asking again for sources failed", it) }.getOrNull()
+            handler.post {
+                asking = false
+                if (isFinishing || leaving) return@post
+                if (json == null || json.has("error")) {
+                    // (Not the end, a few times in a row: asked again in a moment. Then nothing more is waited for.)
+                    if (++againFailed < ASK_AGAIN_TRIES) return@post run { handler.postDelayed({ askAgain() }, ASK_AGAIN_AFTER_FAIL_MS) }
+                    pending = 0
+                    if (waitingForMore) {
+                        waitingForMore = false
+                        if (everStarted || current >= 0) outOfFiles() else nothingToPlay()
+                    }
+                    return@post
+                }
+                againFailed = 0
+                answerCame(json)
+            }
+        }
+    }
+
+    /** An answer asked for again: its files merged in (the one playing, and anything learned about the others,
+     *  kept), then played if nothing was yet, or switched to when it's what the viewer wants. */
+    private fun answerCame(json: JSONObject) {
+        val fresh = parseStreams(json)
+        val wantBefore = audioWant?.let { w -> hasWant(w) }
+        val old = streams
+        val oldKeys = keys
+        val freshKeys = keysOf(fresh)
+        // (The new order; what this play learned of a file kept: its tracks, seen/dead cleared once it played.)
+        val byKey = oldKeys.zip(old).toMap()
+        val merged = fresh.mapIndexed { i, f -> byKey[freshKeys[i]]?.let { o -> f.copy(audio = f.audio ?: o.audio, seen = f.seen && o.seen, dead = f.dead && o.dead) } ?: f } +
+            old.filterIndexed { i, _ -> oldKeys[i] !in freshKeys }
+        val mergedKeys = keysOf(merged)
+        val now = keyAt(current).takeIf { current >= 0 }
+        val back = before
+        streams = merged
+        current = now?.let { mergedKeys.indexOf(it) } ?: -1
+        before = back?.let { b -> oldKeys.getOrNull(b.index)?.let { mergedKeys.indexOf(it) }?.takeIf { it >= 0 }?.let { Before(it, b.at, b.want, b.language, b.heard, b.quality, b.wasQuality, b.qualityWant, b.auto) } }
+        val subs = (json.optJSONArray("subtitles") ?: JSONArray()).let { a ->
+            (0 until a.length()).mapNotNull { a.optJSONObject(it) }.mapNotNull { runCatching {
+                Subtitle(it.getString("url"), it.getString("lang"), it.getString("language"), it.optString("release"))
+            }.getOrNull() }
+        }
+        val newSubs = subs.filter { n -> subtitles.none { it.url == n.url } }
+        subtitles = subtitles + newSubs
+        // (Subtitles that came late: picked as they would have been, when none is showing and they're not off.)
+        if (newSubs.isNotEmpty() && started && onlineSub == null && subsPick != "off") pickSubtitles()
+        json.optLong("linksExpireAt").takeIf { it > 0 }?.let { e -> linksExpireAt = if (linksExpireAt > 0) minOf(linksExpireAt, e) else e }
+        gathering(json)
+        if (started) noteRescue(crashedOpening = false)
+        if (waitingForMore) {
+            val next = nextToTry()
+            if (next >= 0 || pending <= 0) {
+                waitingForMore = false
+                failures = 0
+                return if (current < 0 && !everStarted) startPlaying() else if (next >= 0) play(next, resumeFrom()) else outOfFiles()
+            }
+        }
+        if (inParty) return partyFileCame()
+        if (maybeSwitch()) return
+        notFoundYet()
+        audioWant?.let { w -> if (started && wantBefore == false && hasWant(w) && heardCode() != w) sayAvailable(w) }
+    }
+
+    /** The wanted version came after another started (it wasn't found in time): switched to, from the same
+     *  moment, unless the viewer chose something by hand, it isn't a good moment, or it's another cut. */
+    private fun maybeSwitch(): Boolean {
+        val s = streams.getOrNull(current) ?: return false
+        if (!started || handPicked || inParty || before != null || lookingFor != null || autoSwitchFailed) return false
+        if (firstPictureAt == 0L || System.currentTimeMillis() - firstPictureAt > switchWithinMs) return false
+        if (!player.isPlaying || panel.visibility == View.VISIBLE || upNext.visibility == View.VISIBLE || scrubTo != null || reconnects > 0) return false
+        val total = len()
+        if (total > 0 && total - time() < SWITCH_NOT_NEAR_END_MS) return false
+        val open = switchable(broke).toSet()
+        val target = streams.indices.firstOrNull { i ->
+            val t = streams[i]
+            // (A match when this isn't one; or, when it is, a sharper one in the same language: the best one wanted.
+            // A quality the viewer picked (here, or carried from the last episode) holds: only that quality.)
+            i in open && t.match && (qualityWant == null || t.resolution == qualityWant) &&
+                (!s.match || (qualityWant == null && step(t.resolution) > step(s.resolution) && t.languages == s.languages &&
+                (s.bingeGroup == null || s.bingeGroup != intent.getStringExtra(EXTRA_BINGE)))) &&
+                t.verified && t.cached != false && !t.suspect && !t.seen && !t.dead &&
+                keyAt(i) !in broke && (t.seconds <= 0 || s.seconds <= 0 || kotlin.math.abs(t.seconds - s.seconds) * 1000 <= switchLengthDiffMs)
+        } ?: return false
+        val name = if (s.match) streams[target].resolution.ifEmpty { "Better" }
+            else (audioWant ?: profileAudio.firstOrNull())?.let { SPOKEN[it] ?: it.uppercase() } ?: streams[target].resolution
+        subDelayUs = 0L
+        startNote = "$name version found – switched"
+        // (Wanted as the profile's when none is picked: a file that turns out not to be in it is left.)
+        switchTo(target, "Switching to $name…", want = audioWant ?: profileAudio.firstOrNull().takeIf { !s.match }, language = name,
+            byHand = false, auto = true)
+        autoBack = before?.let { b -> AutoBack(keyAt(target), keyAt(b.index), b, SystemClock.elapsedRealtime()) }
+        return true
+    }
+
+    /** The wanted language (picked, else the profile's) isn't what's playing: said once while add-ons are still
+     *  answering ("Hindi not found yet – playing English"), and once more if none of them had it. */
+    private fun notFoundYet() {
+        if (!started || inParty) return
+        val s = streams.getOrNull(current) ?: return
+        val want = audioWant ?: profileAudio.firstOrNull() ?: return
+        // (By its language only, once its tracks are read: the quality isn't what this says.)
+        if (audioTracks().isEmpty() || heardCode() == want || s.audio?.contains(want) == true || want in s.languages) return
+        val name = SPOKEN[want] ?: return
+        if (pending > 0 && notFoundSaid == null) {
+            notFoundSaid = want
+            showNote("$name not found yet – playing " + (heardNow() ?: "this version"), BACK_NOTE_MS)
+        } else if (pending <= 0 && notFoundSaid == want && !notFoundEnded && !hasWant(want)) {
+            notFoundEnded = true
+            showNote("$name wasn't found for this one", BACK_NOTE_MS)
+        }
+    }
+
+    private fun step(resolution: String) = QUALITY_STEP[resolution] ?: 0
+
+    /** In a party: the party's file came after this TV started on another copy: switched to it, at the party's time. */
+    private fun partyFileCame() {
+        if (!started || current < 0) return
+        val want = partyNext(emptySet()) ?: return
+        if (want == current || keyAt(want) in broke) return
+        // (Only to the party's very file, from a copy that isn't it: never between near copies; never mid-menu or near the end.)
+        if (partyCopy(current) == PartyMatch.Copy.EXACT || partyCopy(want) != PartyMatch.Copy.EXACT) return
+        if (panel.visibility == View.VISIBLE || scrubTo != null) return
+        val total = len()
+        if (total > 0 && total - time() < SWITCH_NOT_NEAR_END_MS) return
+        failures = 0
+        showLoading()
+        say(SWITCHING)
+        play(want, party?.openAt() ?: resumeFrom())
     }
 
     /** The play answer's sources. One the player can't use (no address) is left out, not a reason to stop. */
@@ -466,7 +735,9 @@ class WatchActivity : TvActivity() {
                 cached = if (s.isNull("cached") || !s.has("cached")) null else s.optBoolean("cached"),
                 plugin = s.optBoolean("plugin"), direct = s.optBoolean("direct"),
                 service = s.text("service"), kind = s.text("kind"),
-                key = s.text("key"), seen = s.optBoolean("seen"), dead = s.optBoolean("dead"))
+                key = s.text("key"), seen = s.optBoolean("seen"), dead = s.optBoolean("dead"),
+                size = s.optLong("size"), sizeExact = s.optBoolean("sizeExact"), infoHash = s.text("infoHash"),
+                seconds = s.optLong("seconds"), match = s.optBoolean("match"))
         }.onFailure { Log.w(TAG, "Skipping a source the player can't use", it) }.getOrNull() }
     }
 
@@ -513,6 +784,9 @@ class WatchActivity : TvActivity() {
      * words.
      */
     private fun outOfFiles() {
+        if (holdForMore()) return
+        // (In a party: every source failed, so the others see it isn't playable on this server.)
+        if (inParty && more != MoreSources.LOOKING) party?.copy = PartyMatch.Copy.NONE.word
         // (Every source still being asked for: its answer first.)
         if (more == MoreSources.LOOKING) return lookForMore { if (nextToTry() >= 0) play(nextToTry(), resumeFrom()) else outOfFiles() }
         // Only files named as other episodes: asked whether to play one anyway (a name can be wrong);
@@ -723,7 +997,7 @@ class WatchActivity : TvActivity() {
         val freshKeys = keysOf(fresh)
         fun place(i: Int): Int = oldKeys.getOrNull(i)?.let { freshKeys.indexOf(it) } ?: -1
         val now = place(current)
-        val back = before?.let { b -> place(b.index).takeIf { it >= 0 }?.let { Before(it, b.at, b.want, b.language, b.heard, b.quality, b.wasQuality, b.qualityWant) } }
+        val back = before?.let { b -> place(b.index).takeIf { it >= 0 }?.let { Before(it, b.at, b.want, b.language, b.heard, b.quality, b.wasQuality, b.qualityWant, b.auto) } }
         // (Should the one playing not be there, it's kept, last, so nothing changes under it.)
         streams = if (now >= 0 || current < 0) fresh else fresh + streams[current]
         current = if (now >= 0 || current < 0) now else streams.lastIndex
@@ -745,7 +1019,7 @@ class WatchActivity : TvActivity() {
     /** The audio languages other files the player could switch to now name (Audio lists them): not
      *  one refused by its account, busy or being prepared. */
     private fun languagesElsewhere(except: Set<String> = emptySet()): List<String> =
-        switchable(except).flatMap { streams[it].audio ?: streams[it].languages }.distinct()
+        switchable(except).flatMap { knownLanguages(it) }.distinct()
 
     /** The other files the player could switch to now: not another's, downloaded, not failed or left
      *  this play, not refused by their account, busy or being prepared. (Audio's list and a language
@@ -771,7 +1045,8 @@ class WatchActivity : TvActivity() {
 
     /** Says the wanted language is in Audio now, once a play. */
     private fun sayAvailable(want: String) {
-        if (availableSaid) return
+        // (Not while a picked language is being looked for: that says its own.)
+        if (availableSaid || hunt != null) return
         availableSaid = true
         wantMissing = null
         showNote("${SPOKEN[want] ?: want} audio is available now", BACK_NOTE_MS)
@@ -782,8 +1057,22 @@ class WatchActivity : TvActivity() {
     /** Carrying on after they expired: the source that was playing (its key), its place, and where. */
     private var carryOn: Triple<String, Int, Long>? = null
 
+    /** Nothing to try now but add-ons still answering: the loading screen stays, and what they bring is tried. */
+    private fun holdForMore(): Boolean {
+        if (pending <= 0 || linksToken == null) return false
+        waitingForMore = true
+        showLoading()
+        say(if (everStarted) RECONNECTING else STILL_LOOKING)
+        askAgain()
+        return true
+    }
+
     /** No source is left to try: plain words on the loading screen, never why. */
     private fun nothingToPlay() {
+        // (Add-ons still answering: their answers first.)
+        if (holdForMore()) return
+        // (In a party: the others see it isn't on this server.)
+        if (inParty) party?.copy = PartyMatch.Copy.NONE.word
         // (The server has more to ask: those first, before saying there's nothing.)
         if (more == MoreSources.OFFERED && !askedMore) return moreOrGiveUp(resumeAt)
         outOfFiles()
@@ -791,9 +1080,62 @@ class WatchActivity : TvActivity() {
 
     /** The next source to try (PlayOrder), or -1: the picked language and quality first, never one
      *  tried this play, another's file or one not downloaded. [first]: a key to try before anything else. */
+    /** The file the party's room found for this TV (its key), tried first until it's been tried. */
+    private var partyFirst: String? = null
+
     private fun nextToTry(first: String? = null, capped: Boolean = true): Int =
-        PlayOrder.next(orderFiles(), skip(capped), audioWant, qualityWant, profileAudio.lastOrNull(),
+        partyFirst?.takeIf { it !in skip(capped) }?.let { keys.indexOf(it) }?.takeIf { it >= 0 && waitsNot(it) }
+            ?: partyNext(skip(capped)) ?: PlayOrder.next(orderFiles(), skip(capped), audioWant, qualityWant, profileAudio.lastOrNull(),
             allowed = setOfNotNull(first), first = first, now = System.currentTimeMillis())
+
+    // ---------- Watch party: the host's file among these sources ----------
+
+    /** Source [i] can be tried now by the order's own rules: its service isn't refusing it, and it isn't
+     *  busy or being prepared (those wait their time in the usual order). */
+    private fun waitsNot(i: Int): Boolean {
+        val f = orderFiles().getOrNull(i) ?: return false
+        val now = System.currentTimeMillis()
+        return !f.skipped && (f.busyUntil ?: 0) <= now && (f.preparingUntil ?: 0) <= now
+    }
+
+    private fun matchSource(i: Int) = streams[i].let {
+        PartyMatch.Source(it.filename, it.size, it.sizeExact, it.infoHash, it.resolution, it.cached, it.plugin, it.youtube,
+            it.seconds, it.audio ?: it.languages, it.service, it.kind)
+    }
+
+    /** The party's version of this title (its copies' codes, length, language), or null. */
+    private fun partyPick(): PartyMatch.Pick? {
+        if (!inParty) return null
+        val snap = Party.state?.snap ?: return null
+        if (snap.title.optString("id") != videoId) return null
+        return PartyCheck.pickOf(snap.pick ?: return null)
+    }
+
+    /** In a party (the host's TV too): the party's file, else its first backup, untried here (in the pick's
+     *  order, so every TV fails over the same way), or the closest copy; null to go by the usual order. */
+    private fun partyNext(skip: Set<String>): Int? {
+        if (party == null) return null
+        val pick = partyPick() ?: return null
+        val code = Party.state?.code ?: return null
+        // (The player's own rules still hold: never a file named as another episode or seen gone lately.)
+        val open = streams.indices.filter { i ->
+            val s = streams[i]
+            keyAt(i) !in skip && (s.url.isNotEmpty() || s.youtube != null) && !s.suspect && !s.dead && waitsNot(i)
+        }
+        val (at, copy) = PartyMatch.choose(code, open.map(::matchSource), pick) ?: return null
+        // (The host's file not downloaded yet: a copy ready now plays in step rather than waiting on a
+        // download; the usual order, with its handling of files being prepared, decides.)
+        if (copy == PartyMatch.Copy.NOT_READY) return null
+        return open[at]
+    }
+
+    /** This TV's copy, for the party: in its version, a close one, another, or not ready yet. */
+    private fun partyCopy(i: Int): PartyMatch.Copy? {
+        val pick = partyPick() ?: return null
+        val code = Party.state?.code ?: return null
+        val copy = PartyMatch.copyFor(code, matchSource(i), pick)
+        return PartyMatch.afterOpening(copy, length, pick.lengthMs)
+    }
 
     /** The files not to try now: those tried, and at the cap every followed one (direct files,
      *  plugins and YouTube go on). */
@@ -826,11 +1168,16 @@ class WatchActivity : TvActivity() {
     /** Plays source [index] from [at]. [address]: where its link leads, already asked (a reconnect,
      *  see [reconnect]); otherwise libVLC opens its link itself. */
     private fun play(index: Int, at: Long, address: String? = null, timeout: Long = START_TIMEOUT_MS) {
+        waitingForMore = false
+        // In a party: hands off the player while this file is looked up and opened.
+        if (inParty) party?.opening()
         startTimeout = timeout
         if (index != current) {
             reconnects = 0
             // (A file's own track order: the wanted language's place in this one is worked out again.)
             if (current >= 0) pickedTrack = null
+            // (What another file was heard in isn't this one's.)
+            lastHeard = null
         }
         current = index
         tried += keyAt(index)
@@ -850,6 +1197,7 @@ class WatchActivity : TvActivity() {
         slavesAdded = 0
         onlineSub = null
         val s = streams[index]
+        if (inParty) party?.copy = partyCopy(index)?.word
         Log.i(TAG, "Opening source ${index + 1} of ${streams.size} from ${at / 1000} s")
         // (Its quality and language under the title: never a file's name.)
         subtitleView.text = s.label.takeUnless { it == s.filename }.orEmpty()
@@ -894,10 +1242,13 @@ class WatchActivity : TvActivity() {
      *  another began is ignored. */
     @Volatile private var opening = 0
 
-    private fun open(index: Int, url: String, audio: String?, at: Long) {
+    private fun open(index: Int, url: String, audio: String?, atFirst: Long) {
+        // (In a party: the party's spot as it opens now; the link's lookup may have taken a while.)
+        val at = (if (inParty) party?.openAt() else null) ?: atFirst
         val media = Media(vlc, Uri.parse(url)).apply {
             setHWDecoderEnabled(true, false)
-            if (at > START_GRACE_MS) addOption(":start-time=${at / 1000.0}")
+            // (In a party, always from the party's spot, however near the start.)
+            if (at > START_GRACE_MS || (inParty && at > 0)) addOption(":start-time=${at / 1000.0}")
             // YouTube sends the picture and the sound separately.
             if (audio != null) addSlave(IMedia.Slave(IMedia.Slave.Type.Audio, 4, audio))
             else audioOptions(index).forEach(::addOption)
@@ -958,6 +1309,12 @@ class WatchActivity : TvActivity() {
 
     private fun onPlayerEvent(event: MediaPlayer.Event) {
         if (released) return
+        // (Every start, pause, stop, end and failure, a file's events ignored below too: the round
+        // button follows what the player is doing.)
+        when (event.type) {
+            MediaPlayer.Event.Playing, MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped,
+            MediaPlayer.Event.EndReached, MediaPlayer.Event.EncounteredError -> handler.post { syncPlayIcon() }
+        }
         // The old file's last events, after a new one was handed over: not this file's.
         if (event.type == MediaPlayer.Event.MediaChanged) {
             if (changesPending > 0) changesPending--
@@ -967,7 +1324,7 @@ class WatchActivity : TvActivity() {
         when (event.type) {
             MediaPlayer.Event.Buffering -> if (started) onBuffering(event.buffering)
             MediaPlayer.Event.Playing -> {
-                showPlaying(true)
+                party?.onPlaying()
                 // Open, not yet showing anything: it has started once its first picture is up (Vout),
                 // or, should libVLC reuse the picture's surface and not say so, once time moves on.
                 opened = true
@@ -975,12 +1332,17 @@ class WatchActivity : TvActivity() {
             }
             MediaPlayer.Event.Vout -> if (event.voutCount > 0 && opened && !started) onStarted()
             MediaPlayer.Event.Paused -> {
-                showPlaying(false)
+                // (A pause the party made itself, a first picture or a timed start: no controls for it.)
+                if (party?.takeQuietPause() == true) return
                 saveProgress()
                 setControls(true)
             }
             MediaPlayer.Event.LengthChanged -> {
                 length = event.lengthChanged
+                // (Its length known: a copy that runs much longer or shorter than the host's is another version.)
+                if (inParty && current >= 0) {
+                    party?.copy = partyCopy(current)?.word
+                }
                 if (started && !notTheVideo(length)) goodLength = length
                 // A service sometimes hands back a short error clip ("Unexpected provider
                 // response") in place of the file: move on before it plays or counts as an ending.
@@ -1007,7 +1369,9 @@ class WatchActivity : TvActivity() {
                 // episode. One that keeps dropping counts as failed, and the next source carries on.
                 val len = len()
                 if (len > 0 && lastTime in 0 until len - DROPPED_BEFORE_END_MS) return failed("dropped")
-                if (nextEpisode != null && !upNextDismissed) return playNext()
+                // (In a party nothing more is followed: the host picks what's next.)
+                if (inParty) party?.ended()
+                if (nextEpisode != null && !upNextDismissed && !inParty) return playNext()
                 saveProgress(finished = true)
                 leaving = true
                 // The rating card is up, unanswered: it stays its full time on the last picture, and the
@@ -1039,6 +1403,7 @@ class WatchActivity : TvActivity() {
 
     private fun onStarted() {
         started = true
+        if (firstPictureAt == 0L) firstPictureAt = System.currentTimeMillis()
         everStarted = true
         len().takeIf { it > 0 }?.let { goodLength = it }
         if (subDelayUs != 0L) vlcDo { player.setSpuDelay(subDelayUs) }
@@ -1064,7 +1429,31 @@ class WatchActivity : TvActivity() {
         checkAudio.run()
         // The source you picked works: after a little while (an error clip "plays" for a moment
         // before it's caught), there's nothing to go back to.
-        before?.let { b -> handler.postDelayed({ if (before === b) before = null }, KEEP_BEFORE_MS) }
+        // (By the file, not the Before: a merge of the list rebuilds it. Still on this file this long after:
+        // nothing to go back to, and a language pick's hunt is over.)
+        if (before != null && current >= 0) {
+            val key = keyAt(current)
+            handler.postDelayed({
+                if (!started || current < 0 || keyAt(current) != key) return@postDelayed
+                before = null
+                if (hunt?.trying == key) hunt = null
+            }, KEEP_BEFORE_MS)
+        }
+        // Back on the one before after a version tried for a language pick: the next one, once it plays. (Its
+        // own start: a check that sent it back runs inside the tried one's, before it's open again.)
+        hunt?.takeIf { it.resuming && started && current >= 0 && keyAt(current) != it.trying }?.let { h ->
+            h.resuming = false
+            // (Only back on the one it left: should that one have failed too and another be playing, the hunt
+            // is over, and said so.)
+            if (keyAt(current) != h.origin) return@let run { huntEnd(h, definite = false) }
+            lookingFor = h.name
+            hold("Switching to ${h.name}…")
+            handler.postDelayed({
+                if (hunt !== h) return@postDelayed
+                // (Not playing just then (reconnecting): its next start goes on.)
+                if (started) huntNext() else h.resuming = true
+            }, HUNT_RESUME_MS)
+        }
         // Back on the one you were watching: said plainly, a while, the film playing on.
         wentBack?.let { text ->
             wentBack = null
@@ -1078,7 +1467,7 @@ class WatchActivity : TvActivity() {
         handler.removeCallbacks(stillGettingReady)
         Waiting.off(loadingStatus)
         loading.animate().alpha(0f).setDuration(400).withEndAction { loading.visibility = View.GONE }.start()
-        if (resumed == null && time() > START_GRACE_MS) showNote("Resumed at ${clock(time())}")
+        if (resumed == null && time() > START_GRACE_MS && !inParty) showNote("Resumed at ${clock(time())}")
         resumed = true
         handler.removeCallbacks(saveEvery)
         handler.postDelayed(saveEvery, SAVE_EVERY_MS)
@@ -1088,12 +1477,15 @@ class WatchActivity : TvActivity() {
         // Subtitles once the file's own are listed (big files take a while).
         handler.postDelayed(autoPick, 600)
         handler.postDelayed({ autoPick(force = true) }, 3_000)
+        // In a party: paused on this first picture until the party's timeline says play. (A party that
+        // ended while it opened: its sound comes back.)
+        party?.firstPicture()
     }
 
     private val forgetReconnects = Runnable { if (started) { reconnects = 0; followedOpens = 0 } }
 
     /** Where to carry on from: the last moment that played, in whichever file, or where tonight began. */
-    private fun resumeFrom() = if (lastGood >= 0) lastGood else resumeAt
+    private fun resumeFrom() = (if (inParty) party?.openAt() else null) ?: if (lastGood >= 0) lastGood else resumeAt
 
     /** Whether the source being played has shown its picture at some point in this play. */
     private fun playedHere() = keyAt(current) in played
@@ -1106,6 +1498,8 @@ class WatchActivity : TvActivity() {
      */
     private fun failed(why: String, retry: Boolean = true, report: Boolean = true, network: Boolean = true,
                        ruleOut: Boolean = true) {
+        // (In a party: hands off the player until the next file is open.)
+        if (inParty) party?.opening()
         handler.removeCallbacks(stalled)
         openAnyway = null
         // (The note was about that copy.)
@@ -1118,6 +1512,7 @@ class WatchActivity : TvActivity() {
             lookingFor = null
             versionLook++
             letGo()
+            hunt = null
             showNote(notAvailableNow(name), ERROR_NOTE_MS)
         }
         val at = resumeFrom()
@@ -1135,11 +1530,27 @@ class WatchActivity : TvActivity() {
         // A source you picked yourself didn't play: back to the one you were watching, where you were.
         before?.let { b ->
             before = null
-            wentBack = backLine(b)
+            // (A version tried for a language pick: back, and the next one tried once this plays.)
+            if (!huntTryFailed(b)) backTo(b)
             goneBack(b)
             showLoading()
             say(SWITCHING_BACK)
             return play(b.index, b.at)
+        }
+        // A file the player switched to by itself failing later (an error clip that "ends" after a while):
+        // back to the one it was playing, from here, as quietly.
+        autoBack?.takeIf { a -> current >= 0 && keyAt(current) == a.target && SystemClock.elapsedRealtime() - a.at < AUTO_BACK_MS }?.let { a ->
+            autoBack = null
+            // (No other switch of its own this play, the old file found or not.)
+            autoSwitchFailed = true
+            val index = streams.indices.firstOrNull { keyAt(it) == a.back && it != current }
+            if (index != null) {
+                backTo(a.b)
+                goneBack(a.b)
+                showLoading()
+                say(SWITCHING_BACK)
+                return play(index, resumeFrom())
+            }
         }
         failures++
         // (One the server or the TV's own check judged isn't the connection's: never put back.)
@@ -1154,9 +1565,10 @@ class WatchActivity : TvActivity() {
         // Out of time, with files left: plain words.
         if (System.currentTimeMillis() > budgetEnd) return giveUp(COULDNT_PLAY)
         // About to leave the wanted language: its busy or preparing file may be worth a wait first.
-        wantWait(next)?.let { ms -> return waitThen(ms) }
+        // (Not in a party: there the host's file, or the closest, comes first.)
+        if (!inParty) wantWait(next)?.let { ms -> return waitThen(ms) }
         // Or, the wanted language only in files seen dead: the best of them, once.
-        deadWantInstead(next)?.let { showLoading(); return play(it, at) }
+        if (!inParty) deadWantInstead(next)?.let { showLoading(); return play(it, at) }
         // Few left of the ones that could play: more are asked for meanwhile (the plugins, the extras).
         if (PlayOrder.mainLeft(orderFiles(), tried) <= FEW_LEFT) lookForMoreQuietly()
         showLoading()
@@ -1293,6 +1705,9 @@ class WatchActivity : TvActivity() {
 
     private enum class Check { OPEN, DEAD, AFRESH, NOT_NOW, SILENT }
 
+    /** A busy file (429, or a 503 saying when to ask again) is asked again this many times before the next copy. */
+    private val BUSY_TRIES = 3
+
     /**
      * The TV's own look at the address (one byte asked, 8 s a call, as libVLC would ask), so a dead
      * address fails in a second: dead on 404/410 (a followed link's also on 401/403, a refused or unknown
@@ -1347,10 +1762,16 @@ class WatchActivity : TvActivity() {
         val request = runCatching {
             Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", PLAYER_AGENT).build()
         }.getOrNull() ?: return Check.OPEN
-        var waited = false
+        var waited = 0
         while (attempt == opening && !isFinishing) {
             val asked = runCatching {
-                checkClient.newCall(request).execute().use { r -> r.code to r.header("Retry-After")?.toLongOrNull() }
+                checkClient.newCall(request).execute().use { r ->
+                    // (A busy service says when to ask again: in Retry-After, or in its answer's JSON
+                    // ("retry_after": 5).)
+                    val after = r.header("Retry-After")?.toLongOrNull() ?: if (r.code == 429 || r.code == 503)
+                        runCatching { JSONObject(r.peekBody(2_048).string()).optLong("retry_after").takeIf { it > 0 } }.getOrNull() else null
+                    r.code to after
+                }
             }
             val e = asked.exceptionOrNull()
             if (e != null) {
@@ -1365,14 +1786,16 @@ class WatchActivity : TvActivity() {
             when {
                 code == 404 || code == 410 -> return if (direct) Check.DEAD else Check.AFRESH
                 code == 401 || code == 403 -> return if (direct) Check.OPEN else Check.AFRESH
-                // (A busy host: once more in a moment, then opened anyway.)
-                code == 429 && !waited -> waited = true
+                // (A busy host, or a service still getting the file (503 saying when to ask again): the same
+                // file again in a moment, BUSY_TRIES times; then a busy host's is opened anyway.)
+                code == 429 && waited < BUSY_TRIES -> waited++
+                code == 503 && retryAfter != null && waited < BUSY_TRIES -> waited++
                 // The host itself failing (503 and the like): once more in a moment, then another copy.
-                code >= 500 && !waited -> waited = true
+                code >= 500 && waited == 0 -> waited++
                 code >= 500 -> return Check.NOT_NOW
                 else -> return Check.OPEN
             }
-            Thread.sleep(((retryAfter ?: 2L) * 1000).coerceIn(1_000, 8_000))
+            Thread.sleep(((retryAfter ?: 2L) * 1000).coerceIn(1_000, 10_000))
         }
         return Check.OPEN
     }
@@ -1544,6 +1967,7 @@ class WatchActivity : TvActivity() {
                 if (isFinishing) return@post
                 val new = fresh?.optString("token")?.takeIf { it.isNotBlank() } ?: return@post then(false)
                 streams = streams.map { it.copy(url = it.url.replace("/s/$token/", "/s/$new/")) }
+                if (linksToken == token) linksToken = new
                 subtitles = subtitles.map { it.copy(url = it.url.replace("/s/$token/", "/s/$new/")) }
                 linksExpireAt = fresh.optLong("linksExpireAt")
                 then(true)
@@ -1629,8 +2053,10 @@ class WatchActivity : TvActivity() {
 
     /** The viewer picked [code] in Audio: wanted from now on, through the binge, and kept for the title. */
     private fun picked(code: String) {
+        autoBack = null
         audioWant = code
-        pickState = if (code == profileAudio.firstOrNull()) "" else code
+        // (The profile's own, picked over another kept for the show, is kept as itself: that choice stays.)
+        pickState = if (code == profileAudio.firstOrNull() && pickState.isNullOrEmpty()) "" else code
         pickToSave = pickState
         pickHeard = false
         lineSaid = false
@@ -1703,6 +2129,7 @@ class WatchActivity : TvActivity() {
         val s = streams.getOrNull(current) ?: return@Runnable
         val tracks = audioTracks()
         if (tracks.isEmpty()) return@Runnable
+        handler.post { notFoundYet() }
         val want = audioWant ?: profileAudio.firstOrNull()
         var at = tracks.indexOfFirst { it.id == audioTrackNow() }
         val byNumber = pickedTrack?.first == keyAt(current) || (want != null && s.audio?.contains(want) == true)
@@ -1710,8 +2137,12 @@ class WatchActivity : TvActivity() {
             val better = tracks.indexOfFirst { trackLanguage(it.name) == want && !it.name.contains("comment", true) }
             if (better >= 0) {
                 tracks[better].id.let { id -> vlcDo { player.setAudioTrack(id) } }
-                // (Already heard: what's in libVLC's buffer in the old language goes.)
-                if (started && seekable()) time().let { t -> vlcDo { player.setTime(t) } }
+                // (Already heard: what's in libVLC's buffer in the old language goes. In a playing party: paused
+                // and a little ahead, then played in step with everyone.)
+                if (party?.audioSwitched() != true) {
+                    if (started && seekable()) time().let { t -> vlcDo { player.setTime(t) } }
+                    party?.jumped()
+                }
                 at = better
             }
         }
@@ -1727,16 +2158,22 @@ class WatchActivity : TvActivity() {
             if (pickToSave != null) pickHeard = true
         }
         // (A track that says nothing of its language may be it: only when each says, is it known not there.)
-        if (!started || s.audio?.contains(picked) == true || tracks.any { trackLanguage(it.name).let { l -> l == null || l == picked } })
-            return@Runnable
+        // A version tried for a language pick: what its tracks say here wins over what was read of it (its
+        // name, its header), once all of them are listed.
+        val tryingIt = current >= 0 && hunt?.trying == keyAt(current)
+        if (!started || (!tryingIt && s.audio?.contains(picked) == true) ||
+            tracks.any { trackLanguage(it.name).let { l -> l == null || l == picked } }) return@Runnable
+        if (tryingIt && (tracks.isEmpty() || tracks.size < (hunt?.reads?.get(keyAt(current))?.languages?.size ?: 0))) return@Runnable
+        if (tryingIt) readAudio[keyAt(current)] = tracks.mapNotNull { trackLanguage(it.name) }
         val name = SPOKEN[picked] ?: picked
         val b = before
         if (b != null) {
             before = null
+            val hunting = huntTryFailed(b, wontPlay = false)
             goneBack(b)
             showLoading()
             say(SWITCHING_BACK)
-            wentBack = backLine(b)
+            if (!hunting) backTo(b)
             play(b.index, resumeFrom())
         } else if (more == MoreSources.OFFERED && !askedMore && wantMissing != picked) {
             // (More sources may have it: asked first; this is looked at again when they're in.)
@@ -1746,6 +2183,8 @@ class WatchActivity : TvActivity() {
         } else if (more != MoreSources.LOOKING && hasWant(picked)) {
             // Another file has it, in Audio (it came while this one was opening): said so.
             sayAvailable(picked)
+        } else if (pending > 0) {
+            // (Add-ons still answering: it may come yet, and is switched to if it does: see notFoundYet.)
         } else if (more != MoreSources.LOOKING && !lineSaid) {
             // Said once in a binge (an episode after another without it says nothing more). A file in it
             // that was there but couldn't play now (busy, being prepared, broken): "right now".
@@ -1758,6 +2197,26 @@ class WatchActivity : TvActivity() {
 
     /** A language picked in Audio that only another version has, until that version is heard in it. */
     private var pendingPick: String? = null
+
+    /** What's said once back on [b]: a viewer's pick that didn't work is told; a switch the player made by
+     *  itself that didn't (a late "English" file that wasn't the episode) goes back without a word, and its
+     *  "version found – switched" isn't said either. (The file is in broke: not switched to again.) */
+    private fun backTo(b: Before) {
+        if (!b.auto) { wentBack = backLine(b); return }
+        wentBack = null
+        startNote = null
+        // (Not tried again, nor another late one this play: one flip back and forth is enough.)
+        streams.getOrNull(current)?.let { broke += keyAt(current) }
+        autoSwitchFailed = true
+    }
+
+    /** A switch the player made by itself didn't work this play: it makes no other. */
+    private var autoSwitchFailed = false
+    /** The file the player switched to by itself and the one it left (by their keys: the list is merged and
+     *  re-ranked as answers come), and when: gone back to, quietly, should it fail within AUTO_BACK_MS (an
+     *  error clip that "ends" after a while). A file failing after playing well is just a failure. */
+    private class AutoBack(val target: String, val back: String, val b: Before, val at: Long)
+    private var autoBack: AutoBack? = null
 
     /** Back on the one before a pick: the picks are as they were then. */
     private fun goneBack(b: Before) {
@@ -1861,6 +2320,9 @@ class WatchActivity : TvActivity() {
         if (show == (controls.visibility == View.VISIBLE && controls.alpha > 0f)) return
         if (show) {
             controls.visibility = View.VISIBLE
+            syncPlayIcon()
+            handler.removeCallbacks(iconTick)
+            handler.postDelayed(iconTick, ICON_CHECK_MS)
             controls.animate().alpha(1f).setDuration(180).start()
             drawTimeline(scrubTo ?: time())
             if (panel.visibility != View.VISIBLE) focusTimeline()
@@ -1941,8 +2403,8 @@ class WatchActivity : TvActivity() {
             else -> SEEK_MS
         }
         val target = (scrubTo ?: time()) + direction * step
-        // Skipping forward past the end of an episode goes straight to the next one.
-        if (direction > 0 && target >= len - 2_000 && nextEpisode != null) {
+        // Skipping forward past the end of an episode goes straight to the next one (not in a party).
+        if (direction > 0 && target >= len - 2_000 && nextEpisode != null && !inParty) {
             handler.removeCallbacks(commitScrub)
             scrubTo = null
             return playNext()
@@ -1956,22 +2418,73 @@ class WatchActivity : TvActivity() {
     }
 
     /** The round button shows what OK would do: pause while playing, play while paused. */
+    private var showsPlaying = false
+
     private fun showPlaying(playing: Boolean) {
+        showsPlaying = playing
         playPause.setImageResource(if (playing) R.drawable.ic_pl_pause else R.drawable.ic_pl_play)
         playPause.contentDescription = if (playing) "Pause" else "Play"
+    }
+
+    /** When the viewer last pressed play or pause here: the button shows the press at once, and isn't
+     *  set back by a check made before the player has acted on it. */
+    private var toggledAt = 0L
+
+    /** The round button set from the player itself: ▶ whenever the video isn't moving (paused, stopped,
+     *  opening, waiting for a file), ❚❚ while it plays (a short wait for data mid-film included). */
+    private fun syncPlayIcon() {
+        // (Not while the player lane is changing files: the player isn't asked then, as for its time. The
+        // check posted after that call runs once it's done.)
+        if (released || !::player.isInitialized || switching > 0) return
+        if (settling()) return
+        showPlaying(!stoppedForLookup && player.isPlaying)
+    }
+
+    private fun settling() = SystemClock.elapsedRealtime() - toggledAt < TOGGLE_SETTLE_MS
+
+    /** Whether it's playing as far as a key goes: just after a press, what that press asked (libVLC acts a
+     *  moment later, so a second quick press reads the first's wish); otherwise the player itself. */
+    private fun playingForKeys() = if (settling()) showsPlaying else player.isPlaying
+
+    private val settled = Runnable { syncPlayIcon() }
+
+    /** While the controls are up, the button is checked once a second (a change no event told of). */
+    private val iconTick = object : Runnable {
+        override fun run() {
+            // (Only while the controls are up: they start it again when they next show.)
+            if (released || controls.visibility != View.VISIBLE) return
+            syncPlayIcon()
+            handler.postDelayed(this, ICON_CHECK_MS)
+        }
     }
 
     /** ⏯ toggles; ▶ only plays and ❚❚ only pauses (a remote with both). */
     private fun mediaKey(code: Int) {
         when (code) {
-            KeyEvent.KEYCODE_MEDIA_PLAY -> if (!player.isPlaying) togglePause()
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> if (player.isPlaying) togglePause()
+            // (In a party ▶ and ❚❚ say what's wanted: the party's state, not this TV's, decides.)
+            KeyEvent.KEYCODE_MEDIA_PLAY -> if (inParty) party?.togglePause(true) else if (!playingForKeys()) togglePause()
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> if (inParty) party?.togglePause(false) else if (playingForKeys()) togglePause()
             else -> togglePause()
         }
     }
 
     private fun togglePause() {
-        if (player.isPlaying) {
+        // In a party: the host's goes to everyone; a member's is for them alone (PartyPlayer).
+        if (inParty) {
+            party?.togglePause()
+            setControls(true)
+            return
+        }
+        // (Nothing to play or pause while a file is being looked up, waited for or opened: a play() then
+        // would start the stopped one again behind the loading screen. Its fade as a file starts isn't that:
+        // the film is playing under it.)
+        if (stoppedForLookup || switching > 0 || (loading.visibility == View.VISIBLE && loading.alpha >= 1f)) return
+        val playing = playingForKeys()
+        toggledAt = SystemClock.elapsedRealtime()
+        // (Once the press has settled, the button is set from the player again.)
+        handler.removeCallbacks(settled)
+        handler.postDelayed(settled, TOGGLE_SETTLE_MS + 50)
+        if (playing) {
             vlcDo { player.pause() }
             showPlaying(false)
             showNote("Paused")
@@ -1986,6 +2499,11 @@ class WatchActivity : TvActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Play on TV is asking something over the video: its keys are its own.
         if (Sheet.open) return super.dispatchKeyEvent(event)
+        // In a party, Menu opens the party's panel (catch up, nudge, leave).
+        if (inParty && started && event.keyCode == KeyEvent.KEYCODE_MENU && event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0) showParty()
+            return true
+        }
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         // (A held OK or play key acts once: no flicker of pause and play, no choice made twice.)
         if (event.repeatCount > 0 && event.keyCode in ONCE_KEYS) return true
@@ -1999,6 +2517,7 @@ class WatchActivity : TvActivity() {
             // Back while switching to a version you picked: stay on the one you were watching.
             val b = before ?: return super.dispatchKeyEvent(event)
             before = null
+            hunt = null
             wentBack = null
             goneBack(b)
             say(SWITCHING_BACK)
@@ -2021,7 +2540,12 @@ class WatchActivity : TvActivity() {
             KeyEvent.KEYCODE_BACK -> return true.also { hideRateCard() }
             // Play and pause still do, the card staying up.
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> return true.also {
-                if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || (event.keyCode != KeyEvent.KEYCODE_MEDIA_PAUSE && !player.isPlaying)) {
+                if (inParty) party?.togglePause(when (event.keyCode) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> true
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> false
+                    else -> null
+                })
+                else if (event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || (event.keyCode != KeyEvent.KEYCODE_MEDIA_PAUSE && !player.isPlaying)) {
                     // Asked as you left, and you play on: you're staying after all (not once it's ended).
                     if (!leaving) closeAfterRating = false
                     vlcDo { player.play() }
@@ -2082,7 +2606,10 @@ class WatchActivity : TvActivity() {
                 KeyEvent.KEYCODE_DPAD_LEFT -> return true.also { scrub(-1, event.repeatCount) }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> return true.also { scrub(1, event.repeatCount) }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> return true.also { togglePause() }
-                KeyEvent.KEYCODE_DPAD_UP -> return true
+                // (Up: the party's strip on the title line, when there's one.)
+                KeyEvent.KEYCODE_DPAD_UP -> return true.also {
+                    findViewById<View>(R.id.partyStrip).takeIf { it.visibility == View.VISIBLE }?.requestFocus()
+                }
             }
         }
         return super.dispatchKeyEvent(event)
@@ -2120,12 +2647,14 @@ class WatchActivity : TvActivity() {
 
     // ---------- The side panel: audio, subtitles, sources, picture ----------
 
-    private fun openPanel(title: String, widthDp: Int = PANEL_DP, build: () -> Unit) {
+    private fun openPanel(title: String, widthDp: Int = PANEL_DP, topRight: Boolean = false, build: () -> Unit) {
         panel.layoutParams.width = dp(widthDp)
         panelTitle.text = title
+        panelTitle.visibility = if (title.isEmpty()) View.GONE else View.VISIBLE
         panelItems.removeAllViews()
+        panelFromStrip = topRight
         build()
-        anchorPanel()
+        if (topRight) anchorTopRight() else anchorPanel()
         panel.visibility = View.VISIBLE
         handler.removeCallbacks(hideControls)
         // Focus the chosen entry, or the first one.
@@ -2162,10 +2691,35 @@ class WatchActivity : TvActivity() {
         }
     }
 
+    /** The party's panel: top right, under where its strip sits. */
+    private fun anchorTopRight() {
+        (panel.layoutParams as android.widget.FrameLayout.LayoutParams).apply {
+            gravity = android.view.Gravity.TOP or android.view.Gravity.END
+            leftMargin = 0
+            bottomMargin = dp(24)
+            topMargin = dp(24)
+            rightMargin = dp(56)
+        }
+        panel.requestLayout()
+        panel.alpha = 0f
+        panel.scaleX = 0.94f
+        panel.scaleY = 0.94f
+        panel.post {
+            panel.pivotX = panel.width.toFloat()
+            panel.pivotY = 0f
+            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        }
+    }
+
+    /** The open panel is the party's (it goes back to the strip). */
+    private var panelFromStrip = false
+
     /** Back to the chip the panel came from (or the timeline once the controls are hidden). */
     private fun closePanel() {
         panel.visibility = View.GONE
-        if (controlsShown) (lastChip ?: timeline).requestFocus()
+        val strip = findViewById<View>(R.id.partyStrip).takeIf { panelFromStrip && it.visibility == View.VISIBLE }
+        if (controlsShown) (strip ?: lastChip ?: timeline).requestFocus()
         scheduleHide()
     }
 
@@ -2226,6 +2780,13 @@ class WatchActivity : TvActivity() {
      */
     private fun showAudio() {
         markChip(R.id.chipAudio)
+        // (A party: everyone hears the language picked in the room. Changing it means a new party.)
+        partyPick()?.takeIf { party?.copy != PartyMatch.Copy.LANGUAGE.word }?.language?.takeIf { it.isNotEmpty() }?.let { lang ->
+            openPanel("Audio") {
+                item(SPOKEN[lang] ?: lang.uppercase(), "Same for everyone in the party", chosen = true) {}
+            }
+            return
+        }
         // More sources may bring more languages: asked for now, and the panel fills in when they come.
         lookForMoreQuietly { if (panel.visibility == View.VISIBLE && panelTitle.text == "Audio") showAudio() }
         val tracks = audioTracks()
@@ -2238,7 +2799,8 @@ class WatchActivity : TvActivity() {
             .sortedBy { it.index }
         val hereCodes = here.mapNotNull { trackLanguage(it.value.name) }
         // Languages only other versions have.
-        val elsewhere = languagesElsewhere()
+        // (Not from a file that broke this play: picking it would only fail again.)
+        val elsewhere = languagesElsewhere(except = huntBad)
             .filter { it !in hereCodes && SPOKEN.containsKey(it) }
         val now = playing.takeIf { it >= 0 }?.let { trackLanguage(tracks[it].name) }
         openPanel("Audio") {
@@ -2261,15 +2823,22 @@ class WatchActivity : TvActivity() {
                     }
                     vlcDo { player.setAudioTrack(t.id) }
                     // For this play and the episodes after it, and kept for the title (Settings is where the
-                    // profile's is changed); the profile's own language picked clears it.
+                    // profile's is changed); the profile's own language picked clears it (kept as itself over
+                    // another language kept for the show).
                     if (code != null) picked(code)
                     pickedTrack = keyAt(current) to i
+                    handPicked = true
+                    autoBack = null
                     // (A track that doesn't say its language goes on, by its number, in the same release.)
                     carriedTrack = if (code == null) streams.getOrNull(current)?.bingeGroup?.let { "$it|$i" } else null
-                    // libVLC has a few seconds of the old one buffered: dropped, so it's heard at once.
+                    // libVLC has a few seconds of the old one buffered: dropped, so it's heard at once. (In a playing
+                    // party: dropped paused and a little ahead, then played in step with everyone.)
                     if (seekable()) {
                         val at = time()
-                        vlcDo { player.setTime(at) }
+                        if (party?.audioSwitched() != true) {
+                            vlcDo { player.setTime(at) }
+                            party?.jumped()
+                        }
                         switching(label, at)
                     } else showNote("Audio: $label")
                     noteRescue(crashedOpening = false)
@@ -2329,7 +2898,7 @@ class WatchActivity : TvActivity() {
                     val other = streams.indices.filter { streams[it].resolution != q || (langKnown && !speaks(it, lang)) }.map(::keyAt)
                     val pick = PlayOrder.next(orderFiles(), failedHere + other, lang, q, profileAudio.lastOrNull())
                         .takeIf { it >= 0 } ?: return@item run { qualityWant = previous; showNote("$name isn't available for this one", ERROR_NOTE_MS) }
-                    switchTo(pick, "Switching to $name…", language = null, quality = name, previousQuality = previous)
+                    switchTo(pick, "Switching to $name…", language = null, quality = name, previousQuality = previous, byHand = false)
                 }
             }
             // The way out of a file that plays but is wrong (another episode, sound out of step): the next
@@ -2445,12 +3014,15 @@ class WatchActivity : TvActivity() {
 
     /** Plays source [i] from where this one is, saying [status] while it opens (over the picture). */
     private fun switchTo(i: Int, status: String, want: String? = audioWant, language: String? = null, quality: String? = null,
-                         previousQuality: String? = qualityWant, canGoBack: Boolean = true) {
+                         previousQuality: String? = qualityWant, canGoBack: Boolean = true, byHand: Boolean = true,
+                         auto: Boolean = false) {
+        if (byHand) handPicked = true
+        if (!auto) autoBack = null
         failures = 0
         val at = resumeFrom()
         if (!canGoBack) before = null
         if (started && canGoBack) before = Before(current, at, audioWant, language, heardNow(), quality,
-            streams.getOrNull(current)?.resolution?.let { QUALITY_NAMES[it] }, previousQuality)
+            streams.getOrNull(current)?.resolution?.let { QUALITY_NAMES[it] }, previousQuality, auto = auto)
         audioWant = want
         showLoading()
         say(status)
@@ -2460,7 +3032,7 @@ class WatchActivity : TvActivity() {
 
     /** The pick guard: which pick (a language look, a quality) is the latest, so an older one's late
      *  answer is ignored. */
-    private var versionLook = 0
+    @Volatile private var versionLook = 0
     /** The language a look is under way for (its name), so a failure meanwhile can cancel it. */
     private var lookingFor: String? = null
 
@@ -2468,72 +3040,219 @@ class WatchActivity : TvActivity() {
      *  off, and its "Switching to…" note goes. */
     private fun cancelPick() {
         versionLook++
+        hunt = null
         if (lookingFor != null) {
             lookingFor = null
             letGo()
         }
     }
 
+    /** A language picked in Audio that only other versions list, being looked for (see huntNext). */
+    private class Hunt(val code: String, val name: String, val until: Long) {
+        /** What each version's fresh check found, by key. */
+        val reads = mutableMapOf<String, VersionRead>()
+        /** Versions switched to that didn't do (wouldn't play, or weren't in it after all), by key. */
+        val failed = mutableSetOf<String>()
+        var switches = 0
+        /** The version being switched to now (its key). */
+        var trying: String? = null
+        /** Back on the one before after a try: the next is looked for once that one plays again. */
+        var resuming = false
+        /** The version that was playing when the hunt first switched (its key): the one gone back to. */
+        var origin: String? = null
+        /** The play's links were renewed for it (once a hunt). */
+        var renewed = false
+    }
+
+    /** A version's fresh check (the server's /launcher/audio-languages): its tracks' languages, how long it
+     *  runs, and why it couldn't be read ("busy", "gone"…), each null when not known. */
+    private class VersionRead(val languages: List<String>?, val seconds: Long?, val why: String?)
+
+    private var hunt: Hunt? = null
+    /** The server's limits for a hunt (the play answer's audioPick*: defaults.toml). */
+    private var huntSwitches = 3
+    private var huntChecks = 8
+    private var huntMs = 90_000L
+    /** The tracks' languages read from a version's own file this play, by key (they outlive a merge of the
+     *  list): Audio and a pick go by them. */
+    private val readAudio = mutableMapOf<String, List<String>>()
+
+    /** The language a version's tracks are known to be in, for Audio's list and a pick: what the player read
+     *  of its file, else what the server read, else its name. (A read with a track that doesn't say isn't
+     *  enough to rule a language out.) */
+    private fun knownLanguages(i: Int): List<String> =
+        readAudio[keyAt(i)]?.takeIf { "und" !in it } ?: streams[i].audio ?: streams[i].languages
+
     /**
-     * A language only other versions list: the server reads the best few of those files' own track
-     * lists (their names can be wrong), and the first that has it is switched to, from the same
-     * moment, opened straight in it (by its track's number). One that couldn't be read is only switched
-     * to when none could be confirmed and none was shown not to have it. What's playing carries on
-     * meanwhile, saying so from the moment it's picked; if the new one won't play, or hasn't the
-     * language after all, back to this one, where it was.
+     * A language only other versions list: every version that claims it, best first, is checked afresh
+     * on the server just before it's switched to (its link followed again: still the file, not an error
+     * clip; its own track list; its length), a few at a time (VERSIONS_CHECKED) while what's playing
+     * carries on, saying so. The first that has it is switched to, from the same moment, opened straight
+     * in it (by its track's number). If that one won't play, or isn't in it after all, the player goes back
+     * to the one it was on and tries the next, within the server's limits (switches, checks, time). Only
+     * then is it said not to be there: "for this one" when every version was read and none has it, "right
+     * now" when some couldn't be read or wouldn't play. One the check couldn't confirm is only switched to
+     * when none is confirmed, and only as the first try: after it, only confirmed ones are tried.
      */
     private fun findVersion(code: String, name: String) {
+        cancelPick()
+        hunt = Hunt(code, name, SystemClock.elapsedRealtime() + huntMs)
+        huntNext()
+    }
+
+    /** The versions still worth looking at for [h], best first: not broken this play, not tried in it, not
+     *  read to be without it; dead and lately seen ones last, then by how sure it is, then verified first. */
+    private fun huntCandidates(h: Hunt): List<Int> {
         val files = orderFiles()
         val original = profileAudio.lastOrNull()
-        // The files that speak it by the one rule: its header says so, then its name, then names none;
-        // verified first within each; never another's file, one not downloaded, or one that failed.
-        val all = switchable()
-            .filter { PlayOrder.speaks(files[it], code, original) }
-            .sortedWith(compareBy({ PlayOrder.level(files[it], code, original) }, { if (streams[it].verified) 0 else 1 }))
-        cancelPick()
-        if (all.isEmpty()) return showNote("$name isn't available for this one", ERROR_NOTE_MS)
-        val look = versionLook
-        // Its own header already says so: switched to at once.
-        if (PlayOrder.level(files[all.first()], code, original) == 0) {
-            pendingPick = code
-            return switchTo(all.first(), "Switching to $name…", want = code, language = name)
+        return switchable(huntBad + h.failed)
+            .filter { PlayOrder.speaks(files[it], h.code, original) }
+            .filter { i -> readAudio[keyAt(i)]?.let { r -> "und" in r || h.code in r } ?: true }
+            .sortedWith(compareBy({ PlayOrder.level(files[it], h.code, original) }, { if (streams[it].dead) 1 else 0 },
+                { if (streams[it].seen) 1 else 0 }, { if (streams[it].verified) 0 else 1 }))
+    }
+
+    /** Versions a language pick's hunt switched to this play that wouldn't play or weren't in it: not
+     *  offered in Audio, nor tried, again this play. (Other breaks are as before: a busy or dropped one
+     *  may well play now.) */
+    private val huntBad = mutableSetOf<String>()
+
+    /** A read length far too short for this title (an error clip or a sample); unknown isn't. */
+    private fun tooShort(seconds: Long?) =
+        seconds != null && seconds > 0 && expectedMs > 0 && seconds * 1000 < expectedMs * SHORTEST_PART
+
+    /** The hunt's next step: switch to a version shown to have it; else read the next few; else one that
+     *  may have it; else said not to be there. */
+    private fun huntNext() {
+        val h = hunt ?: return
+        if (isFinishing || leaving) return
+        val now = SystemClock.elapsedRealtime()
+        val most = if (inParty) 1 else huntSwitches
+        val candidates = huntCandidates(h)
+        if (h.switches >= most || now > h.until) return huntEnd(h, definite = false)
+        val sure = candidates.firstOrNull { i ->
+            h.reads[keyAt(i)]?.let { r -> r.why == null && r.languages?.contains(h.code) == true && !tooShort(r.seconds) } == true
         }
-        // (By key: more sources may be merged while the versions are read, which moves the list.)
-        val candidates = all.take(VERSIONS_CHECKED).map { keyAt(it) to streams[it] }
-        lookingFor = name
-        hold("Switching to $name…")
+        if (sure != null) return huntSwitch(h, sure)
+        // (Links too old to follow: renewed first, then on.)
+        if (!h.renewed && linksExpireAt > 0 && System.currentTimeMillis() > linksExpireAt - LINKS_MARGIN_MS) {
+            h.renewed = true
+            lookingFor = h.name
+            hold("Switching to ${h.name}…")
+            val look = versionLook
+            return renewLinks { ok ->
+                if (hunt !== h || look != versionLook || isFinishing) return@renewLinks
+                if (ok && started) huntNext() else huntEnd(h, definite = false)
+            }
+        }
+        val toRead = candidates.filter { keyAt(it) !in h.reads }
+        val checksLeft = huntChecks - h.reads.size
+        if (toRead.isNotEmpty() && checksLeft > 0) return huntRead(h, toRead.take(minOf(VERSIONS_CHECKED, checksLeft)))
+        // (One that may have it: a track that doesn't say its language, in a file named for it, or a file
+        // whose header said it at the play's start; one with no track language only when its header was read.
+        // One the check couldn't settle (never read, couldn't be read, busy, links too old, the check itself
+        // failed) when its name or its earlier header says so, as before the check. Never one read as gone,
+        // refused or being prepared, nor one far too short.)
+        val maybe = candidates.firstOrNull { i ->
+            val r = h.reads[keyAt(i)]
+            val claimed = h.code in streams[i].languages || streams[i].audio?.contains(h.code) == true
+            when {
+                r == null -> claimed
+                r.why in setOf("gone", "refused", "preparing") -> false
+                tooShort(r.seconds) -> false
+                r.why != null || r.languages == null -> claimed
+                else -> if (claimed) "und" in r.languages else r.languages == listOf("und")
+            }
+        }
+        // (Only as the hunt's first try: one not confirmed to have it is tried once, as a pick always was; the
+        // next ones are only those a check showed to have it, so a row of unconfirmed files isn't opened one
+        // after another.)
+        if (maybe != null && h.switches == 0) return huntSwitch(h, maybe)
+        // ("For this one" only when every other version claiming it was read without it: not when one was
+        // busy, broke, or left out for another reason.)
+        val files = orderFiles()
+        val definite = h.failed.isEmpty() && streams.indices.filter { it != current && PlayOrder.speaks(files[it], h.code, profileAudio.lastOrNull()) }.all { i ->
+            h.reads[keyAt(i)]?.let { r -> r.why == null && r.languages != null && "und" !in r.languages && h.code !in r.languages } == true
+        }
+        huntEnd(h, definite)
+    }
+
+    private fun huntEnd(h: Hunt, definite: Boolean) {
+        if (hunt !== h) return
+        hunt = null
+        lookingFor = null
+        letGo()
+        Log.i(TAG, "Looked for ${h.code}: not found (${h.reads.size} read, ${h.switches} tried)")
+        showNote(if (definite) "${h.name} isn't available for this one" else notAvailableNow(h.name), ERROR_NOTE_MS)
+    }
+
+    /** Reads [indices]' files afresh on the server (one call, at most the server's 4), then the next step. */
+    private fun huntRead(h: Hunt, indices: List<Int>) {
+        lookingFor = h.name
+        hold("Switching to ${h.name}…")
+        val look = versionLook
+        // (By key: more sources may be merged while they're read, which moves the list.)
+        val round = indices.map { keyAt(it) to streams[it].url }
         Thread {
             val found = runCatching {
-                val body = JSONObject().put("links", JSONArray(candidates.map { it.second.url })).toString()
+                val body = JSONObject().put("links", JSONArray(round.map { it.second })).put("fresh", true).toString()
                     .toRequestBody("application/json".toMediaType())
                 val request = Request.Builder().url(Server.url + "/launcher/audio-languages").post(body).build()
                 Feed.slow.newCall(request).execute().use { r ->
                     check(r.isSuccessful) { "HTTP ${r.code}" }
-                    JSONObject(r.body!!.string()).getJSONArray("languages")
+                    JSONObject(r.body!!.string())
                 }
             }.onFailure { Log.w(TAG, "Couldn't check the versions' audio", it) }.getOrNull()
             handler.post {
-                if (isFinishing || look != versionLook) return@post
-                lookingFor = null
-                if (found == null) return@post run { letGo(); showNote(notAvailableNow(name), ERROR_NOTE_MS) }
-                val read = candidates.indices.map { k -> found.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } } }
-                val has = candidates.indices.firstOrNull { read[it]?.contains(code) == true }
-                // (A track that doesn't say its language may be it, in a file named for it; one naming no
-                // language only when its header was read: an empty read never qualifies it.)
-                val maybe = candidates.indices.firstOrNull { k ->
-                    val named = code in candidates[k].second.languages
-                    if (named) read[k] == null || read[k]!!.contains("und") else read[k] == listOf("und")
+                if (isFinishing || look != versionLook || hunt !== h) return@post
+                val languages = found?.optJSONArray("languages")
+                val seconds = found?.optJSONArray("seconds")
+                val why = found?.optJSONArray("why")
+                round.forEachIndexed { k, (key, _) ->
+                    val read = if (found == null) VersionRead(null, null, "failed") else VersionRead(
+                        languages?.optJSONArray(k)?.let { a -> (0 until a.length()).map { a.getString(it) } },
+                        seconds?.takeIf { !it.isNull(k) }?.optLong(k),
+                        why?.takeIf { !it.isNull(k) }?.optString(k))
+                    h.reads[key] = read
+                    read.languages?.let { readAudio[key] = it }
                 }
-                val pick = has ?: maybe ?: return@post run { letGo(); showNote("$name isn't available for this one", ERROR_NOTE_MS) }
-                val index = keys.indexOf(candidates[pick].first)
-                if (index < 0) return@post run { letGo(); showNote(notAvailableNow(name), ERROR_NOTE_MS) }
-                pendingPick = code
-                // What its header said, in order: it's opened straight in that track.
-                read[pick]?.let { streams = streams.toMutableList().also { l -> l[index] = l[index].copy(audio = it) } }
-                letGo()
-                switchTo(index, "Switching to $name…", want = code, language = name)
+                Log.i(TAG, "Checked ${round.size} versions for ${h.code}: " + round.joinToString { (key, _) ->
+                    h.reads[key]!!.let { r -> r.why ?: (r.languages?.joinToString("+") ?: "?") + (r.seconds?.let { " ${it}s" } ?: "") } })
+                huntNext()
             }
         }.start()
+    }
+
+    private fun huntSwitch(h: Hunt, index: Int) {
+        val key = keyAt(index)
+        if (h.origin == null && current >= 0) h.origin = keyAt(current)
+        h.switches++
+        h.trying = key
+        h.resuming = false
+        lookingFor = null
+        pendingPick = h.code
+        // What its file said, in order: it's opened straight in that track.
+        h.reads[key]?.languages?.let { streams = streams.toMutableList().also { l -> l[index] = l[index].copy(audio = it) } }
+        letGo()
+        Log.i(TAG, "Trying version ${index + 1} for ${h.code} (${h.switches} of ${if (inParty) 1 else huntSwitches})")
+        switchTo(index, "Switching to ${h.name}…", want = h.code, language = h.name)
+    }
+
+    /** The version being tried for the hunt didn't do (wouldn't play, or isn't in it): back to the one
+     *  before, quietly, and on to the next once that plays again. False when it isn't the hunt's. */
+    private fun huntTryFailed(b: Before, wontPlay: Boolean = true): Boolean {
+        val h = hunt ?: return false
+        if (current < 0 || h.trying != keyAt(current)) return false
+        h.failed += keyAt(current)
+        // (One that played, in other languages, keeps those in Audio: what it was heard in is in readAudio.)
+        if (wontPlay) huntBad += keyAt(current)
+        h.trying = null
+        // (In a party: one try, as the party's file changes for everyone with it.)
+        if (inParty) { hunt = null; return false }
+        h.resuming = true
+        wentBack = null
+        startNote = null
+        return true
     }
 
     private fun showPicture() {
@@ -2550,6 +3269,205 @@ class WatchActivity : TvActivity() {
                     closePanel()
                 }
             }
+        }
+    }
+
+    /** The watch party's panel (top right): how many are watching, Catch up first when you're behind,
+     *  everyone in two columns, the nudge (a friend's TV), Leave or, for the host, End (OK twice).
+     *  From the strip (OK) or Menu. */
+    private fun showParty() {
+        if (!inParty) return
+        val p = party ?: return
+        val st = Party.state ?: return
+        lastChip?.let { markChip(0) }
+        val here = st.members.count { p.watching(it, st) }
+        var first: View? = null
+        openPanel("", 380, topRight = true) {
+            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(2)) }
+            panelItems.addView(box)
+            box.addView(partyText("WATCH PARTY  ·  ${st.code.take(3)} ${st.code.drop(3)}", 8.5f, 700, R.color.muted).apply { letterSpacing = 0.16f })
+            val count = partyText("$here WATCHING", 28f, 800, R.color.text).apply {
+                typeface = resources.getFont(R.font.big_shoulders)
+                fontVariationSettings = "'wght' 800"
+                includeFontPadding = false
+            }
+            box.addView(count, partyGap(6))
+            var behindWords: TextView? = null
+            // Behind (paused just for you, your own pace, fallen behind): Catch up, first.
+            if (p.canCatchUp) {
+                val behind = p.behindNow() ?: 0
+                val card = LinearLayout(this).apply {
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setBackgroundResource(R.drawable.party_toast)
+                    setPadding(dp(14), dp(10), dp(10), dp(10))
+                }
+                val words = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                words.addView(partyText(if (behind >= 1_000) "You're ${clock(behind)} behind the party" else "You're paused", 12f, 600, R.color.text)
+                    .also { behindWords = it })
+                words.addView(partyText(if (p.pausedByMe) "You paused just for you" else "Watching at your own pace", 10f, 500, R.color.muted))
+                card.addView(words, LinearLayout.LayoutParams(0, -2, 1f))
+                val catchUp = partyPill("Catch up") { p.catchUp(); closePanel() }
+                card.addView(catchUp, LinearLayout.LayoutParams(-2, dp(32)))
+                first = catchUp
+                box.addView(card, partyGap(12))
+            }
+            // Everyone, in two columns.
+            val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            fun people(st: Party.State) {
+                grid.removeAllViews()
+                st.members.sortedBy { if (it.host) 0 else if (it.id == st.me) 1 else if (it.here) 2 else 3 }.chunked(2).forEach { pair ->
+                    val row = LinearLayout(this)
+                    pair.forEach { m -> row.addView(partyPerson(m, m.id == st.me, m.host, p.titleId()), LinearLayout.LayoutParams(0, -2, 1f)) }
+                    if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                    grid.addView(row, partyGap(8))
+                }
+            }
+            people(st)
+            box.addView(grid, partyGap(6))
+            // (Kept up to date while it's open, each second: how many are watching, how far behind, everyone's
+            // state. Only words and faces change; nothing that can hold focus.)
+            val live = object : Runnable {
+                override fun run() {
+                    if (!grid.isAttachedToWindow || panel.visibility != View.VISIBLE || !inParty) return
+                    val now = Party.state ?: return
+                    count.text = "${now.members.count { p.watching(it, now) }} WATCHING"
+                    behindWords?.let { w -> val b = p.behindNow() ?: 0; w.text = if (b >= 1_000) "You're ${clock(b)} behind the party" else "You're paused" }
+                    people(now)
+                    handler.postDelayed(this, 1_000)
+                }
+            }
+            handler.postDelayed(live, 1_000)
+            box.addView(View(this).apply { setBackgroundColor(0x14FFFFFF) }, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(12) })
+            if (!p.host) {
+                // The nudge: this TV's picture only, a little earlier or later.
+                box.addView(partyText("", 11f, 600, R.color.text).apply {
+                    text = android.text.SpannableString("Nudge my picture  ·  moves only your TV").apply {
+                        setSpan(android.text.style.ForegroundColorSpan(getColor(R.color.muted)), 16, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }, partyGap(12))
+                val nudges = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+                val now = partyText(nudgeWords(p.nudgeMs), 10.5f, 600, R.color.text).apply {
+                    gravity = android.view.Gravity.CENTER
+                    setBackgroundResource(R.drawable.party_catchup_chip)
+                    setPadding(dp(12), 0, dp(12), 0)
+                }
+                listOf(-5_000L, -1_000L, 0L, 1_000L, 5_000L).forEach { by ->
+                    val v = if (by == 0L) now else partyPill(nudgeWords(by)) { p.nudge(by); now.text = nudgeWords(p.nudgeMs) }
+                    nudges.addView(v, LinearLayout.LayoutParams(-2, dp(28)).apply { if (by != -5_000L) marginStart = dp(6) })
+                    if (first == null && by == -1_000L) first = v
+                }
+                box.addView(nudges, partyGap(7))
+            }
+            // Leave (a friend) or End (the host): OK twice, so a stray press never does it.
+            val bottom = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            val label = if (p.host) "End party" else "Leave party"
+            var armedUntil = 0L
+            var armedAt = 0L
+            lateinit var leave: TextView
+            leave = partyPill(label) {
+                val t = android.os.SystemClock.elapsedRealtime()
+                if (t > armedUntil) {
+                    armedUntil = t + 4_000
+                    armedAt = t
+                    leave.text = "Press OK again"
+                    handler.postDelayed({ if (leave.isAttachedToWindow) leave.text = label }, 4_000)
+                    return@partyPill
+                }
+                // (A second OK too soon after the first (a double press, a remote sending twice) isn't a second.)
+                if (t - armedAt < Party.CONFIRM_GAP_MS) return@partyPill
+                if (p.host) Party.end() else Party.leave()
+                closePanel()
+            }
+            bottom.addView(leave, LinearLayout.LayoutParams(-2, dp(30)))
+            bottom.addView(partyText(if (p.host) "Ends it for everyone. You keep watching." else "You keep watching on your own", 10f, 500, R.color.muted),
+                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(10) })
+            box.addView(bottom, partyGap(14))
+            // (The host's panel has only End in it: focus rests on the panel, so a stray OK ends nothing.)
+            if (first == null) first = View(this).apply { isFocusable = true }.also { box.addView(it, 0, LinearLayout.LayoutParams(1, 1)) }
+        }
+        first?.requestFocus()
+    }
+
+    private fun nudgeWords(ms: Long) = when {
+        ms == 0L -> "0 s"
+        ms > 0 -> "+${ms / 1000} s"
+        else -> "−${-ms / 1000} s"
+    }
+
+    private fun partyGap(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+    private fun partyText(text: String, sp: Float, weight: Int, color: Int) = TextView(this).apply {
+        this.text = text
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sp)
+        fontVariationSettings = "'wght' $weight"
+        setTextColor(getColor(color))
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+
+    /** A pill in the party panel: glass, white when focused. */
+    private fun partyPill(text: String, onPick: () -> Unit) = TextView(this).apply {
+        this.text = text
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        fontVariationSettings = "'wght' 700"
+        setTextColor(getColorStateList(R.color.nav_item_fg))
+        gravity = android.view.Gravity.CENTER
+        setPadding(dp(12), 0, dp(12), 0)
+        setBackgroundResource(R.drawable.pill_bg)
+        isFocusable = true
+        setOnClickListener { onPick() }
+    }
+
+    /** One person in the panel: their face, name (and "· you"), and how they're doing in its colour. */
+    private fun partyPerson(m: Party.Member, you: Boolean, host: Boolean, title: String): View {
+        // (Their word on another title, or none yet: not on this film.)
+        val s = m.status?.takeIf { it.optString("title") == title }
+        val behind = s?.optLong("behindMs") ?: 0
+        val (words, color) = when {
+            !m.here -> "Away" to R.color.muted
+            // (The host left the film for Home or another app, still in the party: as a live party says it.)
+            host && s?.optBoolean("watching", true) == false -> "Host · Away" to R.color.muted
+            host -> "Host" to R.color.lamp
+            you -> when {
+                behind > 3_000 -> "${clock(behind)} behind" to R.color.lamp
+                s?.optBoolean("paused") == true -> "Paused" to R.color.muted
+                else -> "In sync" to R.color.party_ok
+            }
+            s == null -> "In the room" to R.color.muted
+            // (Left the film for Home or another app, still in the party.)
+            !s.optBoolean("watching", true) -> "Away" to R.color.muted
+            s.optString("copy") == "none" -> "Doesn't have it" to R.color.party_bad
+            s.optString("copy") == "unknown" -> "Couldn't check" to R.color.muted
+            s.optString("copy") == "checking" || s.optString("copy") == "waiting" -> "Checking…" to R.color.muted
+            s.optString("copy") == "notReady" -> "Downloading" to R.color.muted
+            !s.optBoolean("ready") -> "Opening…" to R.color.muted
+            behind > 3_000 -> "${clock(behind)} behind" to R.color.lamp
+            s?.optBoolean("paused") == true -> "Paused" to R.color.muted
+            s?.optString("copy") == "other" || s?.optString("copy") == "different" -> "May go out of step" to R.color.lamp
+            s?.optString("copy") == "language" -> "Different language" to R.color.lamp
+            else -> "In sync" to R.color.party_ok
+        }
+        val pic = Avatars.of(m.avatar, m.id)
+        return LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(android.widget.FrameLayout(context).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(pic.tint)
+                }
+                alpha = if (m.here) 1f else 0.4f
+                addView(ImageView(context).apply { setImageResource(pic.image) },
+                    android.widget.FrameLayout.LayoutParams(dp(17), dp(17), android.view.Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(26), dp(26)))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(partyText("", 11f, 600, R.color.text).apply {
+                    text = if (you) android.text.SpannableString("${m.name}  · you").apply {
+                        setSpan(android.text.style.ForegroundColorSpan(getColor(R.color.muted)), m.name.length, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else m.name
+                })
+                addView(partyText(words, 9.5f, 600, color))
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         }
     }
 
@@ -2604,6 +3522,16 @@ class WatchActivity : TvActivity() {
     /** Plays another episode from the list; this one keeps its place. */
     private fun openEpisode(e: Card) {
         if (leaving) return
+        // (The host in a party: the party moves to it; everyone checks and starts it from the room.)
+        if (inParty && party?.host == true) {
+            leaving = true
+            // (This player lets go of the party first: it must not start or take back the old episode.)
+            party?.end(closing = true, takeBack = false)
+            PartyActivity.watchTogether(this, type, e.id, intent.getStringExtra(EXTRA_NAME).orEmpty(),
+                listOfNotNull(e.episode, e.name).joinToString("  ·  "), intent.getStringExtra(EXTRA_ART))
+            finish()
+            return
+        }
         handler.removeCallbacks(tickDown)
         saveProgress()
         leaving = true
@@ -2618,12 +3546,22 @@ class WatchActivity : TvActivity() {
     /** Tells the server where we're up to (it keeps Continue watching and the play history). */
     private fun saveProgress(finished: Boolean = false) {
         if (!everStarted) return
+        // (The language heard, while it plays: at the very end its tracks may be gone. None when its
+        // tracks don't say.)
+        // (Not cleared when no track is said to play: kept from the last time one was.)
+        if (started && !finished && audioTracks().isNotEmpty()) heardCode()?.let { lastHeard = it }
+        // (Watched to the end, or left in the credits.)
+        if (finished || (started && inCredits())) keepHeardLanguage()
         // (Mid-switch or reconnecting: where it had got to, in the file that was playing.)
         val duration = if (started) len() else goodLength
         val position = if (finished) duration else if (started) scrubTo ?: time() else lastGood
         if (position <= 0 || duration <= 0) return
         // (Only the ending says it's finished: a place at or past the length is no place to resume.)
         if (!finished && position >= duration) return
+        // (A party never moves this profile's saved place backwards: joining one at 0:20 keeps 1:40,
+        // and a host's jump back keeps the furthest place reached.)
+        if (inParty && !finished && position < maxOf(resumeAt, partyFurthest)) return
+        if (inParty) partyFurthest = maxOf(partyFurthest, position)
         // Paused (nothing moved since): nothing new to say.
         // (Unmoved since the last save: nothing to send, unless a pick is waiting to be saved.)
         if (!finished && position == savedAt && subsToSave == null && (pickToSave == null || !pickHeard)) return
@@ -2632,6 +3570,50 @@ class WatchActivity : TvActivity() {
     }
 
     private var savedAt = -1L
+    private var lastHeard: String? = null
+
+    /** The language [keepHeardLanguage] would keep now, or null: a series, outside a party, nothing picked
+     *  or kept for it, no version picked by hand, heard in a language that isn't the profile's (which only
+     *  happens when no file in the profile's played: none found, or the ones said to be in it broke). */
+    private fun keptLanguage(): String? {
+        if (type != "series" || party != null || pickState != null || handPicked) return null
+        // (Heard now, it's noted; at the very end the player may say no track plays: the one heard last, then.)
+        val now = if (started && audioTracks().isNotEmpty()) heardCode() else null
+        if (now != null) lastHeard = now
+        val heard = now ?: lastHeard ?: return null
+        val profile = profileAudio.firstOrNull() ?: return null
+        if (heard == profile) return null
+        // (A file the server has in the profile's language, its track merely tagged otherwise (a tool's
+        // default "English" on every track): not a reason.)
+        streams.getOrNull(current)?.let { if (it.match || it.audio?.contains(profile) == true) return null }
+        return heard
+    }
+
+    /** An episode watched to the end (or left for the next one) in another language than the profile's
+     *  (its own wasn't found: a Hindi show, English wanted), with no language picked for the show: that
+     *  language is kept as the show's, so its next episodes start in it (from Up next, Home or its page) with no look for the
+     *  profile's. A language picked in Audio (or kept before) is left as it is; picking one changes it. */
+    private fun keepHeardLanguage() {
+        val heard = keptLanguage() ?: return saidNotKept()
+        Log.i(TAG, "Kept $heard as this show's language")
+        pickState = heard
+        audioWant = heard
+        pickToSave = heard
+        pickHeard = true
+    }
+
+    /** Why the language heard wasn't kept as the show's, said once a play (for the logs). */
+    private fun saidNotKept() {
+        // (One picked or kept already: nothing to keep.)
+        if (notKeptSaid || type != "series" || pickState != null) return
+        notKeptSaid = true
+        val now = if (started && audioTracks().isNotEmpty()) heardCode() else null
+        val file = streams.getOrNull(current)
+        Log.i(TAG, "No language kept for this show: heard ${now ?: "-"}, last heard ${lastHeard ?: "-"}, profile " +
+            "${profileAudio.firstOrNull() ?: "-"}, by hand $handPicked, party ${party != null}, " +
+            "file in it ${file?.match == true || file?.audio?.contains(profileAudio.firstOrNull()) == true}")
+    }
+    private var notKeptSaid = false
 
     /** Position, real playback time since the last save, audio language and where the play came from. */
     private fun progressBody(position: Long, duration: Long): JSONObject {
@@ -2877,11 +3859,14 @@ class WatchActivity : TvActivity() {
     }
 
     private fun checkUpNext(time: Long) {
+        // (No countdown to the next episode in a party: the host picks what's next.)
+        if (inParty) return
         val len = length.takeIf { it > 0 && !notTheVideo(it) } ?: return
         if (len - time <= UP_NEXT_AT_MS && scrubTo == null && nextEpisode == null) maybeAskRating()
         val next = nextEpisode ?: return
-        // In the last few minutes, the next episode's sources are found ahead of time.
-        if (started && len - time <= PREFETCH_BEFORE_MS) prefetchNext(next)
+        // In the episode's last stretch, the next episode's sources are found ahead of time, so skipping
+        // to it in the credits starts it at once.
+        if (started && len - time <= lookAheadMs(len)) prefetchNext(next)
         val inEnd = len - time <= UP_NEXT_AT_MS
         val shown = upNext.visibility == View.VISIBLE
         when {
@@ -2904,20 +3889,31 @@ class WatchActivity : TvActivity() {
 
     /** Whether playback is in the last stretch (where Up next shows): the episode counts as finished. */
     private fun inCredits(): Boolean {
-        val len = length.takeIf { it > 0 } ?: return false
+        // (Not an error clip or a sample: it's all "credits".)
+        val len = length.takeIf { it > 0 && !notTheVideo(it) } ?: return false
         return len - time() <= UP_NEXT_AT_MS
     }
 
-    /** What this episode asked for ahead of time; asked once (again only if the source changed). */
+    /** What this episode asked for ahead of time, and when; asked once (again if the source changed,
+     *  or, still playing, once it's too old to be used). */
     private var prefetched: String? = null
+    private var prefetchedAt = 0L
+
+    /** How long before the end the next episode is looked up: the server's share of the length, but no
+     *  earlier than its lookup keeps (so it's still good at the end) and no later than the last minutes. */
+    private fun lookAheadMs(len: Long) =
+        (len * nextLookupPercent / 100).coerceAtMost(NextUp.MAX_AGE_MS - PREFETCH_BEFORE_MS).coerceAtLeast(PREFETCH_BEFORE_MS)
 
     private fun prefetchNext(next: NextEpisode) {
         // Handing over (or gone): the next episode is taking, or has taken, what was fetched.
         if (leaving || isFinishing) return
-        val path = playPath(type, next.id, streams.getOrNull(current)?.bingeGroup, pickState)
-        if (path == prefetched) return
+        // (With the language this episode would keep, so the next one's ask is the same.)
+        val kept = if (pickState == null) keptLanguage() else null
+        val path = playPath(type, next.id, seasonRelease(), pickState ?: kept)
+        if (path == prefetched && SystemClock.elapsedRealtime() - prefetchedAt < NextUp.MAX_AGE_MS) return
         prefetched = path
-        val want = audioWant
+        prefetchedAt = SystemClock.elapsedRealtime()
+        val want = audioWant ?: kept
         // Every source asked straight after, unseen, when the answer hasn't the picked language and the
         // server has more (and a more answer in this binge hasn't already come back without it).
         NextUp.fetch(path, ::playCall) { json ->
@@ -2939,14 +3935,24 @@ class WatchActivity : TvActivity() {
      * Opens the next episode, keeping to the same release. This one is saved as finished, unless
      * [finished] is false (skipped mid-way with the Next episode button): then it keeps its place.
      */
+    /** The release the next episode keeps to (the server takes it as what's wanted only when it's also in the
+     *  wanted language: a backup played for want of it doesn't stop the next episode looking for it). */
+    private fun seasonRelease() = streams.getOrNull(current)?.bingeGroup
+
     private fun playNext(finished: Boolean = true) {
+        // (In a party the host picks what's next, for everyone.)
+        if (inParty) return
         val next = nextEpisode ?: return
         if (leaving) return
         handler.removeCallbacks(tickDown)
+        // (On to the next episode, however early (the Next episode button mid-way too): the language
+        // heard is the show's, as at the end; not while the profile's is still being looked for (add-ons
+        // still answering, more sources or another language being looked through): it may yet be found.)
+        if (pending <= 0 && more != MoreSources.LOOKING && lookingFor == null && hunt == null) keepHeardLanguage()
         saveProgress(finished = finished)
         leaving = true
         startActivity(intent(this, type, next.id, intent.getStringExtra(EXTRA_NAME).orEmpty(), next.label,
-            intent.getStringExtra(EXTRA_ART), streams.getOrNull(current)?.bingeGroup,
+            intent.getStringExtra(EXTRA_ART), seasonRelease(),
             source.copy(origin = "up_next", row = null, slot = null)).let(::carry))
         finish()
     }
@@ -2961,7 +3967,8 @@ class WatchActivity : TvActivity() {
     /** For Play on TV (see NowPlaying). */
     private val asPlayer = object : NowPlaying.Player {
         override fun pauseForQuestion() =
-            (::player.isInitialized && player.isPlaying).also { if (it) vlcDo { player.pause() } }
+            // (In a party a question doesn't pause the film: the party plays on.)
+            (::player.isInitialized && player.isPlaying && !inParty).also { if (it) vlcDo { player.pause() } }
         override fun carryOn() {
             if (::player.isInitialized) vlcDo { player.play() }
         }
@@ -2975,6 +3982,9 @@ class WatchActivity : TvActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // (The party goes on without this player: the TV stays in it until it leaves.)
+        party?.end(closing = true)
+        partyOverlay?.stop()
         if (NowPlaying.current === asPlayer) NowPlaying.current = null
         PlayerRescue.clear(this, rescueToken)
         handler.removeCallbacksAndMessages(null)
@@ -3000,12 +4010,16 @@ class WatchActivity : TvActivity() {
         }
         vlcThread.shutdown()
         moreIo.shutdown()
+        againIo.shutdown()
         io.shutdown()
     }
 
     companion object {
         private const val TAG = "Nightcap"
         private const val EXTRA_TYPE = "type"
+        private const val EXTRA_PARTY = "party"
+        /** The file the party's room found (its link): tried first. */
+        private const val EXTRA_PARTY_LINK = "partyLink"
         private const val EXTRA_ID = "id"
         private const val EXTRA_NAME = "name"
         private const val EXTRA_EPISODE = "episode"
@@ -3025,7 +4039,7 @@ class WatchActivity : TvActivity() {
         private const val DROPPED_BEFORE_END_MS = 3 * 60_000L
         private const val MAX_RECONNECTS = 3
         private val YOUTUBE_ID = Regex("[A-Za-z0-9_-]{11}")
-        /** How long before the end the next episode's sources are looked up. */
+        /** The next episode's sources are looked up this long before the end at the latest (see lookAheadMs). */
         private const val PREFETCH_BEFORE_MS = 3 * 60_000L
         /** How long after a picked source starts it can still fail back to the one before. */
         private const val KEEP_BEFORE_MS = 15_000L
@@ -3054,6 +4068,10 @@ class WatchActivity : TvActivity() {
         private const val SEEK_MS = 10_000L
         private const val SCRUB_SETTLE_MS = 550L
         private const val HIDE_AFTER_MS = 4_000L
+        /** How often the round button is checked against the player while the controls are up. */
+        private const val ICON_CHECK_MS = 1_000L
+        /** After a press, how long the button keeps showing it before checks may change it. */
+        private const val TOGGLE_SETTLE_MS = 1_500L
         private const val SAVE_EVERY_MS = 30_000L
         private const val START_GRACE_MS = 5_000L
         private const val START_TIMEOUT_MS = 30_000L
@@ -3103,6 +4121,12 @@ class WatchActivity : TvActivity() {
         private const val TOO_MANY_REQUESTS = "Too many requests right now. Try again in a few minutes."
         private const val ACCOUNT_PROBLEM = "There's a problem with your streaming account."
         private const val RECONNECTING = "Reconnecting…"
+        private const val STILL_LOOKING = "Still looking for sources…"
+        /** A failed ask again is asked again after this, this many times in a row at most. */
+        private const val ASK_AGAIN_AFTER_FAIL_MS = 5_000L
+        private const val ASK_AGAIN_TRIES = 3
+        /** No switch this close to the end. */
+        private const val SWITCH_NOT_NEAR_END_MS = 5 * 60_000L
         private const val SWITCHING = "Switching…"
         /** Quality's last line: another copy of this one. */
         private const val TRY_ANOTHER = "Try another version"
@@ -3115,6 +4139,8 @@ class WatchActivity : TvActivity() {
         /** "Hindi isn't available right now. Still in English.": up this long. */
         private const val BACK_NOTE_MS = 5_000L
         private const val CLEAN_PLAY_MS = 10 * 60_000L
+        /** How long after the player switches by itself a failure of that file still goes back quietly. */
+        private const val AUTO_BACK_MS = 3 * 60_000L
         /** Open, and time has moved on this far: started, even if libVLC never said a picture is up. */
         private const val STARTED_AFTER_MS = 1_500L
         /** How long the player waits for no connection, or for the server waking up, before giving up. */
@@ -3133,6 +4159,7 @@ class WatchActivity : TvActivity() {
         /** The Quality panel's qualities, best first (as the server names them), and what they're called. */
         private val QUALITIES = listOf("4K", "1080p", "720p", "480p")
         private val QUALITY_NAMES = mapOf("4K" to "4K", "1080p" to "1080p", "720p" to "720p", "480p" to "SD")
+        private val QUALITY_STEP = mapOf("480p" to 1, "720p" to 2, "1080p" to 3, "4K" to 4)
         /** A playback link's token ({server}/s/{token}/{n}). */
         private val TOKEN = Regex("""/s/([A-Za-z0-9_-]{16,64})/\d+""")
         /** Two-letter audio codes and their three-letter ones (libVLC is told both). */
@@ -3143,6 +4170,8 @@ class WatchActivity : TvActivity() {
         )
         /** How many versions are looked in for a language picked in the Audio panel (the server's most). */
         private const val VERSIONS_CHECKED = 4
+        /** Back on the one before after a version tried for a language pick: this long playing before the next. */
+        private const val HUNT_RESUME_MS = 1_500L
 
         /** The server's play info for one film or episode; [binge] keeps a season on the same release. */
         /** [audio]: the pick (a code, "" cleared, null: the title's saved one, "*"). */
@@ -3166,6 +4195,22 @@ class WatchActivity : TvActivity() {
 
         private fun playCall(path: String) = playClient.newCall(Request.Builder().url(Server.url + path).build())
 
+        /** A watch party's room: this title's play answer asked for now (again: asked afresh), held for
+         *  its player (as a party opens it: no language or binge carried); its answer, to wait on. */
+        fun partyLookup(type: String, id: String, again: Boolean): java.util.concurrent.Future<JSONObject?>? {
+            // (Every add-on waited for: the room is told every file this home has, not just the first that'd do.)
+            val path = playPath(type, id, null, null) + "&all=1"
+            NextUp.fetch(path, ::playCall, again) { null }
+            return NextUp.peek(path)
+        }
+
+        /** The party's check asking again while its add-ons are still answering (same token: see askAgain). */
+        fun partyAgain(type: String, id: String, token: String, pending: Int): JSONObject? =
+            runCatching { fetchPlay(playPath(type, id, null, null) + "&all=1&again=" + Uri.encode(token) + "&pending=$pending") }.getOrNull()
+
+        /** The room's latest answer, for the party's player to start from (its files that came late too). */
+        fun partyKeep(type: String, id: String, json: JSONObject) = NextUp.put(playPath(type, id, null, null) + "&all=1", json)
+
         private fun fetchPlay(path: String): JSONObject {
             val request = Request.Builder().url(Server.url + path).build()
             return playClient.newCall(request).execute().use { r -> JSONObject(r.body!!.string()) }
@@ -3180,11 +4225,12 @@ class WatchActivity : TvActivity() {
         /** [id] is the Stremio video id: "tt…" for a film, "tt…:season:episode" for an episode. */
         fun intent(
             context: Context, type: String, id: String, name: String, episode: String?, art: String?,
-            binge: String? = null, source: PlaySource = PlaySource.DIRECT,
+            binge: String? = null, source: PlaySource = PlaySource.DIRECT, party: Boolean = false, partyLink: String? = null,
         ): Intent = source.into(
             Intent(context, WatchActivity::class.java)
                 .putExtra(EXTRA_TYPE, type).putExtra(EXTRA_ID, id).putExtra(EXTRA_NAME, name)
-                .putExtra(EXTRA_EPISODE, episode).putExtra(EXTRA_ART, art).putExtra(EXTRA_BINGE, binge),
+                .putExtra(EXTRA_EPISODE, episode).putExtra(EXTRA_ART, art).putExtra(EXTRA_BINGE, binge)
+                .putExtra(EXTRA_PARTY, party).putExtra(EXTRA_PARTY_LINK, partyLink),
         )
     }
 }

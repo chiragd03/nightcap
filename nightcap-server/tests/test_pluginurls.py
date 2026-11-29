@@ -55,8 +55,7 @@ class TheCheck(unittest.TestCase):
         self.listening.listen(4)
         self.addCleanup(self.listening.close)
         self.port = self.listening.getsockname()[1]
-        for p in (mock.patch.object(http.own_aiostreams, "address", return_value=None),
-                  mock.patch.object(http, "PLUGINS", {("127.0.0.1", self.port)})):
+        for p in (mock.patch.object(http, "PLUGINS", {("127.0.0.1", self.port)}),):
             p.start()
             self.addCleanup(p.stop)
 

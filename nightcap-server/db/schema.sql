@@ -1,5 +1,5 @@
 -- Nightcap's own data: accounts, their profiles, and everything each profile watches.
--- Stremio is only used for what its add-ons give us (streams via AIOStreams, subtitles);
+-- Stremio is only used for what its add-ons give us (streams, subtitles);
 -- Cinemeta (a free public service) still supplies episode numbering, TMDB everything else.
 --
 -- The server applies this itself when it starts, whenever it has changed (nightcap/schema.py): safe
@@ -20,9 +20,8 @@ CREATE TABLE IF NOT EXISTS accounts (
 -- The account's secrets, encrypted with the server's SECRETS_KEY (pgp_sym_encrypt).
 CREATE TABLE IF NOT EXISTS account_secrets (
     account_id      uuid PRIMARY KEY REFERENCES accounts ON DELETE CASCADE,
-    aiostreams_url  bytea,          -- the add-on address, which carries the debrid setup
     subtitle_urls   bytea,          -- JSON list of subtitle add-on addresses
-    stream_urls     bytea,          -- JSON list of extra stream add-ons AIOStreams can't reach
+    stream_urls     bytea,          -- JSON list of stream add-on addresses, in the household's order
     ai_api_key      bytea,          -- the key for the AI that picks and searches (whose: ai_provider)
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
@@ -475,28 +474,11 @@ CREATE UNLOGGED TABLE IF NOT EXISTS wrong_tries (
 );
 CREATE INDEX IF NOT EXISTS wrong_tries_by ON wrong_tries (kind, at, who);
 
--- Nightcap's own AIOStreams (running next to the server): the household's debrid keys
--- (JSON {"servicea": "…", …}) and its setup there (JSON {"uuid", "password", "encryptedPassword",
--- "url"}), both encrypted like the other secrets.
-ALTER TABLE account_secrets ADD COLUMN IF NOT EXISTS debrid_keys bytea;
-ALTER TABLE account_secrets ADD COLUMN IF NOT EXISTS aiostreams_setup bytea;
-
--- The household setup the server's owner chose for this server's own AIOStreams (an AIOStreams
--- setup, as JSON, its debrid services' keys left empty), in place of the built-in one (see
--- own_aiostreams.py; its address is a setting). One row or none.
-CREATE TABLE IF NOT EXISTS own_aiostreams (
-    one             boolean PRIMARY KEY DEFAULT true CHECK (one),
-    template        jsonb NOT NULL,
-    updated_at      timestamptz NOT NULL DEFAULT now()
-);
--- (A row from before the address became a setting is taken out once, so the built-in setup is used.)
-DO $$ BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.columns
-               WHERE table_schema = current_schema() AND table_name = 'own_aiostreams' AND column_name = 'url') THEN
-        DELETE FROM own_aiostreams;
-        ALTER TABLE own_aiostreams DROP COLUMN url, DROP COLUMN IF EXISTS services, DROP COLUMN IF EXISTS need_a_service;
-    END IF;
-END $$;
+-- Streams come only from the household's own add-ons: no AIOStreams of the server's own, no keys of
+-- its debrid services kept here.
+ALTER TABLE account_secrets DROP COLUMN IF EXISTS aiostreams_url, DROP COLUMN IF EXISTS debrid_keys,
+    DROP COLUMN IF EXISTS aiostreams_setup;
+DROP TABLE IF EXISTS own_aiostreams;
 
 -- Invites, one device each: an invite's code joins one TV or browser, then stops working (or after
 -- 24 hours unused). Several may be open at once. [label] is who or what it's for ("Bedroom TV"),
@@ -587,3 +569,20 @@ DELETE FROM livetv_failures WHERE device_id IS NULL;
 ALTER TABLE livetv_failures ALTER COLUMN device_id SET NOT NULL;
 ALTER TABLE livetv_failures DROP CONSTRAINT IF EXISTS livetv_failures_pkey;
 CREATE UNIQUE INDEX IF NOT EXISTS livetv_failures_device ON livetv_failures (account_id, device_id, channel);
+
+-- ---------- Watch parties ----------
+
+-- This server's party relay, where every household's TVs start their watch parties (one row or none).
+-- Written by the setup, never by the server; the server reads it every few seconds, so a change needs no
+-- restart. [secret] is the relay's ticket key for this server (base64url text, as the relay is given it),
+-- encrypted with SECRETS_KEY like the households' secrets; [key_id] names it on the relay, [relay_id] is
+-- the relay's own PARTY_RELAY_ID. [name] (optional): what the TVs call it; the address's host otherwise.
+CREATE TABLE IF NOT EXISTS party_relay (
+    one         boolean PRIMARY KEY DEFAULT true CHECK (one),
+    url         text NOT NULL,
+    relay_id    text NOT NULL,
+    key_id      text NOT NULL,
+    secret      bytea NOT NULL,
+    name        text,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);

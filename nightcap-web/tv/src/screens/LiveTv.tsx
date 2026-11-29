@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { openParty } from '../party/open'
 import { focus as focusEl } from '../focus'
 import { Clock } from '../home/Widgets'
 import * as live from '../livetv'
@@ -116,6 +117,7 @@ export default function LiveTv() {
   })
 
   const pickRail = (entry: Entry) => {
+    if (entry === 'party') { setRail(false); return openParty(nav) }
     setRail(false)
     if (entry === 'live') return setTimeout(() => r.focusCard(0, 0), 0)
     const page = homePage(entry)
@@ -256,7 +258,8 @@ function Preview({ c, active }: { c: LiveCard; active: boolean }) {
     if (!active || (c.state && c.state !== 'live' && c.state !== '24/7')) return
     let gone = false, hls: { destroy(): void } | null = null, v: HTMLVideoElement | null = null
     const t = setTimeout(() => {
-      live.play(c.id).then(async p => {
+      // (A muted preview: the server doesn't wait to read the channel's list again for it.)
+      live.play(c.id, { preview: true }).then(async p => {
         const s = p.streams.find(x => !x.recipe) ?? p.streams[0]
         if (gone || !s || !box.current) return
         let got: { url: string; hls?: object } | null = { url: s.url }

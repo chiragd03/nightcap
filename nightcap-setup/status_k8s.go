@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// A Kubernetes server's parts, as its pods have them: each by its component (db, aiostreams,
+// A Kubernetes server's parts, as its pods have them: each by its component (db,
 // server), running or not, and ready (healthy) or still starting.
 func kubeParts(s savedServer) ([]part, string) {
 	out, err := kubectlQuick(s.Context, "get", "pods", "-n", s.Namespace, "-l", kubeSelector(s.Slug), "-o", "json")

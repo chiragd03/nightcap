@@ -56,6 +56,10 @@
 .rail-item.active { color: var(--ink); background: var(--text); }
 
 .rail-icon { display: grid; place-items: center; flex: none; width: 22px; }
+/* How many are in the party: a small lamp-coloured badge on its icon, on phones only (the panel's label
+   says it elsewhere). */
+.rail-icon { position: relative; }
+.rail-count { display: none; }
 
 .rail-label {
   display: flex;
@@ -103,4 +107,28 @@
   .rail-signout, .rail-wide { display: none; }
   .rail-item.home-page { color: var(--ink); background: var(--text); }
   .rail-profile { height: 44px; margin: 0; }
+  .rail-count {
+    position: absolute;
+    top: -6px;
+    right: -9px;
+    display: grid;
+    place-items: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: 9px;
+    background: var(--lamp);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+  }
+}
+/* (The narrowest phones: seven entries with the party's, so a little less room around each.) */
+@media (max-width: 360px) {
+  .rail-panel,
+  .rail-panel:not(.closed):hover,
+  .rail-panel:has(:focus-visible) { padding-left: 4px; padding-right: 4px; }
+  .rail-item { padding: 0 8px; }
+  .rail-profile { padding: 0 2px; }
 }

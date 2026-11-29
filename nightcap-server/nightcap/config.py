@@ -27,16 +27,24 @@ FREE_TABLES = {"ai.prices", "home.language_rows", "home.countries"}
 ENVIRONMENT = {
     "SERVER_NAME": "server.name", "MODE": "server.mode", "PORT": "server.port",
     "DISCOVERY_PORT": "server.discovery_port", "ADVERTISE_PORT": "server.advertise_port",
-    "PUBLIC_URL": "server.public_url", "OWN_AIOSTREAMS_URL": "server.own_aiostreams_url",
+    "PUBLIC_URL": "server.public_url",
     "PLUGIN_URLS": "server.plugin_urls",
     "TZ": "server.timezone", "DEFAULT_COUNTRY": "server.country",
     "TRUSTED_PROXY": "server.trusted_proxy",
     "MAX_BODY_BYTES": "server.max_body_bytes", "MAX_IMPORT_BYTES": "server.max_import_bytes",
-    "AI_MODEL": "ai.model", "APP_RELEASES": "app.releases",
+    "AI_MODEL": "ai.model", "APP_RELEASES": "app.releases", "NIGHTCAP_EXTENSIONS_REPO": "extensions.repo",
+    "NIGHTCAP_EXTENSIONS_KEY": "extensions.key",
     "MIN_REBUILD_HOURS": "recommendations.rebuild_min_hours", "MAX_AGE_HOURS": "recommendations.rebuild_max_hours",
     "BECAUSE_ROWS": "recommendations.because_rows",
     "LOOKUP_BUDGET_S": "playback.lookup_budget_seconds", "CACHE_ENTRIES": "advanced.cache.entries",
 }
+
+
+# Settings that are gone, and where what they did went.
+_PARTY_MOVED = "the party relay is set on the owner's page now (see API.md: The server's relay: set on the owner's page)"
+MOVED = {"server.party_relay": _PARTY_MOVED, "server.party_lookup": "there's no code lookup any more: " + _PARTY_MOVED}
+MOVED_ENVIRONMENT = {"PARTY_RELAY": "server.party_relay", "PARTY_LOOKUP": "server.party_lookup",
+                     "PARTY_HOST_SECRET": "server.party_relay", "PARTY_RELAY_ID": "server.party_relay"}
 
 
 class BadSetting(SystemExit):
@@ -59,6 +67,8 @@ def _merge(base, own, where, prefix=""):
     for name, value in own.items():
         dotted = f"{prefix}{name}"
         if name not in base:
+            if dotted in MOVED:
+                raise BadSetting(f"{where}: {dotted} is gone: {MOVED[dotted]}")
             raise BadSetting(f"{where}: there's no setting called {dotted} (see {DEFAULTS_FILE})")
         default = base[name]
         if isinstance(default, dict) and dotted in FREE_TABLES:
@@ -130,6 +140,11 @@ S = _namespace(VALUES)
 A = S.advanced          # (the advanced ones, for short)
 
 
+# The watch party's timings (see defaults.toml): the least and most each may be.
+PARTY_SECONDS = {"countdown_seconds": (2, 10), "jump_wait_seconds": (4, 20), "stall_wait_seconds": (5, 60),
+                 "behind_seconds": (2, 30), "join_give_up_seconds": (15, 120), "good_match_seconds": (15, 300)}
+
+
 def _check():
     """Settings that don't fit together: said as the server starts (they're allowed, as they may be meant)."""
     warn = lambda text: log.warning("Settings: %s", text)
@@ -139,8 +154,31 @@ def _check():
         warn("playback.lookup_budget_seconds is 60 or more: the TV stops waiting for sources at 60")
     if A.timeouts.plugin_seconds >= S.playback.lookup_budget_seconds:
         warn("advanced.timeouts.plugin_seconds isn't under playback.lookup_budget_seconds")
+    if S.playback.play_fallback_seconds + 2 * (A.timeouts.length_check_seconds + 1) >= 85:
+        warn("playback.play_fallback_seconds (with the length checks after it) is near the TV's 90 s wait for an answer")
+    if A.timeouts.plugins_after_seconds + A.timeouts.plugin_seconds + 2 * (A.timeouts.length_check_seconds + 1) >= 88:
+        warn("advanced.timeouts.plugins_after_seconds + plugin_seconds (with the length checks) is near the TV's 90 s wait")
+    if S.playback.poll_wait_seconds >= 60:
+        warn("playback.poll_wait_seconds is 60 or more: the players wait 90 s for an answer")
+    if S.advanced.cache.sources_minutes * 60 < S.playback.switch_within_seconds:
+        warn("advanced.cache.sources_minutes is shorter than playback.switch_within_seconds: late sources may be gone")
+    if S.household.remove_unused_min_days < 1 or S.household.free_browser_after_days < S.household.remove_unused_min_days:
+        raise BadSetting("household.remove_unused_min_days should be 1 or more, free_browser_after_days at least that")
+    if S.playback.audio_pick_switches < 1 or S.playback.audio_pick_checks < 1 or S.playback.audio_pick_seconds < 15:
+        raise BadSetting("playback.audio_pick_switches and audio_pick_checks should be 1 or more, audio_pick_seconds 15 or more")
+    if not 1 <= S.playback.next_episode_lookup_percent <= 90:
+        raise BadSetting(f"playback.next_episode_lookup_percent is {S.playback.next_episode_lookup_percent}: it should be 1 to 90")
+    if not 1 <= S.livetv.read_before_play_seconds <= 40:
+        raise BadSetting(f"livetv.read_before_play_seconds is {S.livetv.read_before_play_seconds}: it should be 1 to 40 (the TV waits 60 s)")
     if A.devices.watching_seconds <= 60:
         warn("advanced.devices.watching_seconds is 60 or less: the players report every 30 seconds")
+    for env, dotted in MOVED_ENVIRONMENT.items():
+        if os.environ.get(env, "").strip():
+            warn(f"{env} is set but no longer read: {MOVED[dotted]}")
+    for name, (least, most) in PARTY_SECONDS.items():
+        value = getattr(S.party, name)
+        if not least <= value <= most:
+            raise BadSetting(f"party.{name} is {value}: it should be {least} to {most} seconds")
     if A.devices.tv_off_after_minutes <= A.devices.last_used_save_minutes:
         warn("advanced.devices.tv_off_after_minutes isn't over last_used_save_minutes: a TV in use can look off")
     if A.devices.play_on_tv_pickup_seconds <= 10:
@@ -187,8 +225,8 @@ SERVER_NAME = S.server.name
 # admins (see owner.py). Unset: there's no owner.
 OWNER_KEY = os.environ.get("OWNER_KEY", "").strip()
 
-# A read-only GitHub token for a private releases repository (see appupdate.py). Unset: the repository
-# is read as a public one.
+# A read-only GitHub token for a private releases repository (see appupdate.py), and for the extensions'
+# (see extensions.py). Unset: the releases repository is read as a public one, and there are no extensions.
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 
 # The web app's built files (nightcap-web's dist/), served at /app/. The image puts them here.

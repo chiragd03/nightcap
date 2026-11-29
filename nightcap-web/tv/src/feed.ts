@@ -136,3 +136,12 @@ export async function widgets(): Promise<Widgets | null> {
     return r.body as Widgets
   } catch { return null }
 }
+
+/** The card Home keeps focus on when a Home asked for a change made elsewhere (an episode finished, a
+ * title watched) comes back built afresh (the Android TV's HomeActivity, 6eaea43): where the viewer is now,
+ * else where they were when it was asked; none for a Home that's just newer (it doesn't move what they're on). */
+export const focusFor = <P>(asked: P | undefined, now: P | undefined): P | undefined => (asked ? now ?? asked : undefined)
+
+/** Focus kept nowhere in particular (no card focused, the side menu, say): the fresh Home is still shown
+ * as it comes, focus left where it is (Android's ("", "")). */
+export const NO_PIN = { row: '', card: '' }

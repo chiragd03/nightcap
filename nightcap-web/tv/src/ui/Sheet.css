@@ -22,6 +22,11 @@
 .sheet-dim.closing { animation: fade-out 150ms both; }
 .sheet-dim.closing .sheet { animation: sheet-out 150ms both; }
 .sheet-title { margin: 0 10rem 4rem; font-size: 13rem; font-weight: 700; }
+.sheet-title.busy { display: flex; align-items: center; }
+/* A wait: a small spinner before the title, in the lamp's colour. */
+.sheet-spin { width: 14rem; height: 14rem; margin-right: 8rem; border-radius: 50%; border: 2rem solid rgba(246, 183, 60, 0.2); border-top-color: var(--lamp); box-sizing: border-box; animation: sheet-spin 0.9s linear infinite; }
+@keyframes sheet-spin { to { transform: rotate(360deg); } }
+.sheet-sub.clamp { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
 .sheet-sub { margin: 0 10rem 10rem; color: var(--muted); font-size: 9.5rem; line-height: 1.45; }
 .sheet-item {
   display: flex;

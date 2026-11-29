@@ -1,7 +1,7 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
 import { appWorker } from './appWorker.ts'
-import { privateHandler } from './privateHandler.ts'
+import { extensionsDev } from './extensionsDev.ts'
 
 // The Nightcap server the dev server forwards API calls to. In production the server serves
 // this app itself, so every call is relative and no address is needed.
@@ -21,8 +21,10 @@ const preloadFonts = (): Plugin => ({
 
 export default defineConfig({
   base: '/app/',
-  plugins: [react(), privateHandler(), appWorker(), preloadFonts()],
+  plugins: [react(), extensionsDev(), appWorker(), preloadFonts()],
   server: {
-    proxy: { '/launcher': api, '/household': api, '/server': api, '/join': api, '/ready': api, '/s/': api, '/limits.json': api, '/livetv': api },
+    proxy: { '/launcher': api, '/household': api, '/server': api, '/join': api, '/ready': api, '/s/': api, '/limits.json': api, '/livetv': api,
+      // The Live TV extension's ticket, and its file (when none is built here: extensionsDev.ts).
+      '/extensions': api, '/app/extensions': api },
   },
 })

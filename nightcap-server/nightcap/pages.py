@@ -46,6 +46,8 @@ def title_page(ctype, imdb_id):
         "facts": " · ".join(f for f in facts if f), "rating": x.get("rating"),
         "overview": d.get("overview") or meta.get("description") or "",
         "backdrop": x.get("backdrop"), "trailer": trailer_for(imdb_id, ctype, x), "logo": meta.get("logo"),
+        # (The watch party's room shows it beside the title.)
+        "poster": x.get("poster") or meta.get("poster"),
     }
 
     sections, focus = [], None

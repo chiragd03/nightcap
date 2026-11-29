@@ -16,15 +16,35 @@
   flex-direction: column;
   gap: 2px;
   width: min(360px, 100%);
+  /* (A long list, such as a party's languages, scrolls inside the window's height.) */
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(238, 241, 247, 0.25) transparent;
   padding: 10px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
   animation: menu-in var(--dur) cubic-bezier(0.2, 0, 0, 1);
 }
 @keyframes menu-in { from { opacity: 0; transform: translateY(10px) scale(0.97); } }
 
+.menu > * { flex-shrink: 0; }
 .menu-head { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px 12px; }
 .menu-head b { font-size: 17px; font-weight: 700; }
 .menu-head span { font-size: 13px; color: var(--muted); }
+/* (Something under way: a small turning ring in the lamp's colour, as the TV's sheet.) */
+.menu-busy {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 10px;
+  vertical-align: -1px;
+  border: 2px solid var(--lamp);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: menu-turn 0.9s linear infinite;
+}
+@keyframes menu-turn { to { transform: rotate(360deg); } }
 
 .menu-item {
   display: flex;

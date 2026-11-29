@@ -1,0 +1,189 @@
+/* The watch party's screen, as the Android TV's PartyActivity (1rem = 1dp): the heading top left, the code on
+   glass top right, the keys (or the room's buttons) bottom left; 48 × 30 margins. Chromium 68: no flex gap,
+   no inset, no backdrop-filter. */
+
+.pt { position: absolute; top: 0; right: 0; bottom: 0; left: 0; overflow: hidden; }
+.pt-column { position: absolute; top: 30rem; right: 48rem; bottom: 30rem; left: 48rem; display: flex; flex-direction: column; }
+.pt-grow { flex: 1; }
+
+.pt-eyebrow { display: flex; align-items: center; color: var(--muted); font-size: 8rem; font-weight: 700; letter-spacing: 0.18em; white-space: pre; }
+.pt-eyebrow.lamp { color: var(--lamp); }
+.pt-eyebrow.soft { color: #b4bccb; }
+.pt-dot { width: 6rem; height: 6rem; margin-right: 8rem; border-radius: 4rem; background: var(--lamp); }
+.pt-heading { margin: 0; padding-top: 10rem; font: 800 40rem/1.05 'Big Shoulders', sans-serif; text-shadow: 0 0 10rem rgba(0, 0, 0, 0.6); }
+.pt-sub { margin: 0; padding-top: 4rem; color: #b4bccb; font-size: 12rem; font-weight: 500; }
+
+/* A pill, as the Android TV's pill_bg: glass, a white pill with dark words when focused. */
+.pt-pill {
+  height: 36rem;
+  padding: 0 18rem;
+  border: 0;
+  border-radius: 15rem;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.043));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.14);
+  color: var(--text);
+  font: 700 13rem/1 'Hanken', sans-serif;
+  white-space: nowrap;
+}
+.pt-pill.word { font-size: 11rem; }
+.pt-pill:focus { outline: none; background: rgba(255, 255, 255, 0.96); box-shadow: none; color: var(--ink); }
+
+/* Join: the keys bottom left, three columns; the number keys' word beside the last row. */
+.pt-keys { display: flex; align-items: flex-end; }
+.pt-pad { display: flex; flex-wrap: wrap; width: 264rem; }
+.pt-pad .pt-pill { width: 78rem; margin: 8rem 10rem 0 0; padding: 0; }
+.pt-keys-hint { padding: 0 0 10rem 6rem; color: #b4bccb; font-size: 10.5rem; font-weight: 500; }
+
+/* The code on glass, top right. */
+.pt-codecard {
+  position: absolute;
+  top: 30rem;
+  right: 48rem;
+  padding: 14rem 20rem;
+  border-radius: 28rem;
+  background: linear-gradient(180deg, rgba(24, 32, 51, 0.88), rgba(11, 15, 26, 0.92));
+  box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.18);
+}
+.pt-tiles { display: flex; padding: 10rem 0; }
+.pt-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44rem;
+  height: 58rem;
+  margin-left: 6rem;
+  border-radius: 9rem;
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.16);
+  font: 800 36rem/1 'Big Shoulders', sans-serif;
+  font-feature-settings: 'tnum';
+}
+.pt-tile:first-child { margin-left: 0; }
+.pt-tile.gap { margin-left: 10rem; }
+.pt-tile.next { background: rgba(246, 183, 60, 0.12); box-shadow: inset 0 0 0 2rem var(--lamp); }
+.pt-note { max-width: 290rem; margin: 0; color: #b4bccb; font-size: 10.5rem; font-weight: 500; white-space: pre-wrap; }
+
+/* ---------- The room (PartyActivity's room, PartySeats) ---------- */
+
+/* The film's picture behind, darkened at the left and under the seats; it fades in, then drifts. */
+.pt-art { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 600ms; animation: pt-drift 40s ease-in-out infinite alternate; }
+.pt-art.in { opacity: 1; }
+@keyframes pt-drift { to { transform: scale(1.05); } }
+.pt-scrim { position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(90deg, #090d16 0, rgba(9, 13, 22, 0.7) 25%, rgba(9, 13, 22, 0) 100%); }
+.pt-floor { position: absolute; right: 0; bottom: 0; left: 0; height: 64%; background: linear-gradient(180deg, rgba(9, 13, 22, 0), rgba(9, 13, 22, 0.86) 50%, rgba(9, 13, 22, 0.95)); }
+/* (Hidden, or the app hidden: everything rests.) */
+.pt-room.resting *, body.asleep .pt-room * { animation-play-state: paused !important; }
+
+/* The poster; the title, what it is, the party's language; this TV's check. */
+.pt-title-row { display: flex; align-items: flex-start; min-height: 132rem; padding-top: 10rem; box-sizing: border-box; }
+.pt-poster { flex: none; width: 80rem; height: 120rem; margin-right: 18rem; border-radius: 8rem; object-fit: cover; box-shadow: 0 4rem 12rem rgba(0, 0, 0, 0.45); }
+.pt-room.many .pt-poster { width: 56rem; height: 84rem; }
+.pt-info { display: flex; flex-direction: column; min-width: 0; }
+.pt-title {
+  width: 520rem;
+  margin: 0;
+  font: 800 40rem/0.92 'Big Shoulders', sans-serif;
+  text-shadow: 0 0 10rem rgba(0, 0, 0, 0.6);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.pt-room.many .pt-title { font-size: 30rem; -webkit-line-clamp: 1; }
+.pt-meta { margin: 0; padding-top: 4rem; white-space: pre; color: #b4bccb; font-size: 12rem; font-weight: 500; }
+.pt-watching { display: flex; align-items: center; margin: 0; padding-top: 6rem; }
+.pt-watching b { padding-left: 8rem; font-size: 12rem; font-weight: 600; font-feature-settings: 'tnum'; }
+.pt-steps { display: flex; flex-direction: column; padding-top: 8rem; }
+.pt-steps-head { padding-bottom: 4rem; }
+.pt-step { display: flex; align-items: center; margin: 0; padding: 2rem 0; color: #b4bccb; font-size: 12rem; font-weight: 500; font-feature-settings: 'tnum'; white-space: pre; }
+.pt-step.now { color: var(--text); font-weight: 600; }
+.pt-step > span:last-child { padding-left: 9rem; }
+.pt-step-mark { display: flex; color: #7edfa3; }
+.pt-step-dot { width: 5rem; height: 5rem; margin: 0 4rem; border-radius: 3rem; background: rgba(255, 255, 255, 0.35); }
+.pt-verdict { display: flex; align-items: center; margin: 0; padding-top: 8rem; font-size: 14rem; font-weight: 700; }
+.pt-verdict svg { margin-right: 7rem; }
+.pt-verdict-sub { max-width: 520rem; margin: 0; white-space: pre-wrap; padding-top: 2rem; color: #b4bccb; font-size: 12rem; font-weight: 500; }
+
+/* Everyone, in seats: up to 5 a row, centred. */
+.pt-seats { display: flex; flex-direction: column; align-items: center; margin-top: 14rem; }
+.pt-seat-row { display: flex; }
+.pt-seat-row + .pt-seat-row { margin-top: 10rem; }
+.pt-seat { display: flex; flex-direction: column; align-items: center; margin: 0 9rem; }
+.pt-room.many .pt-seat { margin: 0 6rem; }
+.pt-frame { position: relative; display: block; width: 94rem; height: 94rem; }
+.pt-room.many .pt-frame { width: 74rem; height: 74rem; }
+.pt-frame.arrive { animation: pt-arrive 380ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
+@keyframes pt-arrive { from { transform: scale(0.6); opacity: 0; } }
+.pt-ring { position: absolute; top: 0; left: 0; }
+.pt-ring.spin { animation: pt-spin 1.2s linear infinite; }
+.pt-ring.info, .pt-ring.ghost { animation: pt-breathe 1s ease-in-out infinite alternate; }
+.pt-ring.ghost { animation-duration: 1.2s; }
+@keyframes pt-spin { to { transform: rotate(360deg); } }
+@keyframes pt-breathe { from { opacity: 0.42; } to { opacity: 1; } }
+.pt-disc {
+  position: absolute;
+  top: 7rem;
+  left: 7rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 80rem;
+  height: 80rem;
+  border-radius: 50%;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(0, 0, 0, 0.2));
+  box-shadow: inset 0 0 0 0.75rem rgba(255, 255, 255, 0.15);
+}
+.pt-room.many .pt-disc { width: 60rem; height: 60rem; }
+.pt-disc img { width: 64%; height: 64%; }
+.pt-disc.plus { background: none; box-shadow: none; color: var(--muted); }
+.pt-seat.away .pt-disc { opacity: 0.35; }
+.pt-seat.away .pt-disc img { filter: grayscale(1); }
+.pt-crown { position: absolute; top: 2rem; right: 2rem; display: flex; align-items: center; justify-content: center; width: 22rem; height: 22rem; border-radius: 50%; background: var(--lamp); color: #1a1206; }
+.pt-room.many .pt-crown { width: 18rem; height: 18rem; }
+.pt-name { width: 104rem; margin-top: 6rem; overflow: hidden; font-size: 12.5rem; font-weight: 600; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.pt-room.many .pt-name { width: 92rem; }
+.pt-seat.ghost .pt-name { width: auto; color: var(--muted); }
+.pt-you { color: var(--muted); }
+.pt-seat-status { display: flex; align-items: center; margin-top: 3rem; font-size: 11rem; font-weight: 600; white-space: nowrap; }
+.pt-seat-status svg { margin-right: 4rem; }
+
+/* The live line, the tally and its bar. */
+.pt-status { display: flex; flex-direction: column; align-items: center; margin-top: 8rem; }
+.pt-line {
+  width: 640rem;
+  margin: 0;
+  font-size: 14rem;
+  font-weight: 500;
+  text-align: center;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.pt-line.ended { color: #b4bccb; }
+.pt-tally { margin: 0; padding: 5rem 0 6rem; color: #b4bccb; font-size: 10rem; font-weight: 600; font-feature-settings: 'tnum'; text-align: center; white-space: pre; }
+.pt-tally-bar { display: flex; width: 300rem; height: 8rem; }
+.pt-seg { flex: 1; border-radius: 4rem; }
+.pt-seg + .pt-seg { margin-left: 4rem; }
+.pt-seg.spin { background: rgba(255, 255, 255, 0.25); animation: pt-seg 1s ease-in-out infinite alternate; }
+.pt-seg.dashed { box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.3); }
+.pt-seg.plain { background: rgba(255, 255, 255, 0.12); }
+@keyframes pt-seg { to { opacity: 0.5; } }
+
+/* The buttons, bottom left: 38 dp pills; one that does nothing yet is dimmed, and still takes focus. */
+.pt-buttons { display: flex; align-items: center; }
+.pt-buttons .pt-pill { height: 38rem; margin-right: 10rem; font-size: 12rem; white-space: pre; }
+.pt-pill.dim { opacity: 0.55; }
+.pt-pill.start { transition: transform 300ms; }
+.pt-pill.glow { transform: scale(1.06); }
+
+/* The code, smaller (78%) once friends are in, for guests, or once started. */
+.pt-codecard.room { padding: 13rem 16rem 12rem; transform-origin: top right; transition: transform 300ms; }
+.pt-codecard.room.small { transform: scale(0.78); }
+.pt-codecard.room .pt-tiles { padding: 8rem 0; }
+.pt-codecard.room .pt-tile { width: 34rem; height: 46rem; margin-left: 5rem; font-size: 30rem; }
+.pt-codecard.room .pt-tile:first-child { margin-left: 0; }
+.pt-codecard.room .pt-tile.gap { margin-left: 8rem; }
+.pt-codecard.room .pt-note { max-width: 232rem; }
+.pt-relay { width: 232rem; margin: 0; padding-top: 3rem; color: #b4bccb; font-size: 7.5rem; font-weight: 500; word-wrap: break-word; }

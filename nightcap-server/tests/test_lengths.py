@@ -73,6 +73,13 @@ class Lengths(unittest.TestCase):
         self.assertEqual(out["b"]["fileAudio"], ["en", "hi"])
         self.assertNotIn("fileAudio", out["d"])
 
+    def test_how_long_each_runs_comes_with_it(self):
+        # (For a watch party: copies that run as long are the same cut.) Unread: no "seconds".
+        out = {s["url"]: s for s in playback.check_lengths(sources("b", "e", "c"), 11_700, False, rank)}
+        self.assertEqual(out["b"]["seconds"], round(11_700 * 0.91))
+        self.assertEqual(out["c"]["seconds"], 6)
+        self.assertNotIn("seconds", out["e"])
+
     def test_episodes_run_freer(self):
         out = playback.check_lengths(sources("b", "d"), 11_700 * 0.6, True, rank)
         self.assertFalse(any("otherLength" in s for s in out))

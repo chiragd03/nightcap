@@ -1,0 +1,17 @@
+{
+  "name": "nightcap-party",
+  "private": true,
+  "type": "module",
+  "description": "Watch party relay (see PROTOCOL.md)",
+  "scripts": {
+    "test": "node --experimental-strip-types --no-warnings --test relay/core.test.ts relay/settings.test.ts relay/codes.test.ts relay/tickets.test.ts relay/limits.test.ts relay/node.test.ts",
+    "relay": "node --experimental-strip-types --no-warnings relay/node.ts",
+    "test:worker": "node --experimental-strip-types --no-warnings --test relay/worker.test.ts"
+  },
+  "dependencies": {
+    "ws": "8.18.3"
+  },
+  "devDependencies": {
+    "wrangler": "4.158.0"
+  }
+}

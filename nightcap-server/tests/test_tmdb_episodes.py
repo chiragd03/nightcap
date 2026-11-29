@@ -183,44 +183,39 @@ class OutEarlyInContinueWatching(unittest.TestCase):
 
 
 class UnverifiedAskedAgain(unittest.TestCase):
-    """A list with no source known to be the episode is kept 2 minutes, not 20 (playback.ask_again);
-    what a new episode's look found is kept as "verified" or "some" (playback.look_for_sources)."""
+    """An add-on's answer with no source known to be the episode is kept 2 minutes, not 20
+    (playback._kept_answer); what a new episode's look found is kept as "verified" or "some"
+    (playback.look_for_sources)."""
 
     VID = "tt1281973:20:71"
-    HD = {"filename": "HD Server 1", "direct": True, "url": "https://a/1"}
-    UNNAMED = {"filename": "", "url": "https://b/2"}
-    EP71 = {"filename": "Bigg Boss S20E71 1080p", "url": "https://c/3"}
 
-    def again(self, streams, age):
+    def kept(self, sure, age):
         import time as t
         from nightcap import playback
-        return playback.ask_again([t.time() - age, (streams, [], True)], self.VID, ["Bigg Boss"])
+        with mock.patch.object(playback.cache, "get", return_value=(t.time() - age, {"items": [{"url": "x"}], "sure": sure})):
+            return playback._kept_answer("addon:acc:x:" + self.VID)
 
-    def test_none_verified_is_asked_again_after_two_minutes(self):
-        self.assertFalse(self.again([self.HD, self.UNNAMED], 60))
-        self.assertTrue(self.again([self.HD, self.UNNAMED], 180))
+    def test_an_unsure_answer_is_asked_again_after_two_minutes(self):
+        self.assertIsNotNone(self.kept(False, 60))
+        self.assertIsNone(self.kept(False, 180))
 
-    def test_a_verified_list_is_kept(self):
-        self.assertFalse(self.again([self.HD, self.UNNAMED, self.EP71], 600))
+    def test_a_sure_answer_is_kept(self):
+        self.assertIsNotNone(self.kept(True, 600))
+        self.assertIsNone(self.kept(True, 3600))
 
-    def test_only_extras_is_asked_again_as_before(self):
-        self.assertTrue(self.again([dict(self.EP71, direct=True)], 180))
-
-    def look(self, streams):
+    def look(self, verified):
         from nightcap import playback
         put = {}
-        with mock.patch.object(playback, "cached", return_value=(streams, [], True)), \
-                mock.patch.object(playback, "title_names", return_value=["Bigg Boss"]), \
+        streams = [{"_verified": v} for v in verified]
+        with mock.patch.object(playback, "play_sources", return_value=(streams, [], 0, None)), \
                 mock.patch.object(playback, "ready_key", side_effect=lambda v: "ready:" + v), \
-                mock.patch.object(playback, "play_key", side_effect=lambda v: "play:" + v), \
-                mock.patch.object(playback.cache, "drop"), \
                 mock.patch.object(playback.cache, "put", side_effect=lambda k, v, at=None: put.update({k: v})):
             return playback.look_for_sources(self.VID), put["ready:" + self.VID]
 
     def test_what_a_look_found_is_kept(self):
         # Out by the clock any sources will do (files named by date); early only a verified one.
-        self.assertEqual(self.look([self.HD, self.UNNAMED]), (True, "some"))
-        self.assertEqual(self.look([self.HD, self.EP71]), (True, "verified"))
+        self.assertEqual(self.look([False, False]), (True, "some"))
+        self.assertEqual(self.look([False, True]), (True, "verified"))
         self.assertEqual(self.look([]), (False, False))
 
 

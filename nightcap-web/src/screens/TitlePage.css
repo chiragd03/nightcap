@@ -97,7 +97,8 @@
   animation: rate-in var(--dur) cubic-bezier(0.2, 0, 0, 1) both; }
 @keyframes rate-in { from { opacity: 0; transform: translateY(14px) scale(0.96); } }
 .rate-eyebrow { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; }
-.rate-title { max-width: 100%; margin-top: 8px; overflow: hidden; font: 800 clamp(28px, 4vw, 38px)/1 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; text-transform: uppercase; white-space: nowrap; text-overflow: ellipsis; }
+.rate-title { max-width: 100%; margin-top: 8px; overflow: hidden; font: 800 clamp(28px, 4vw, 38px)/1 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; text-transform: uppercase; white-space: nowrap; text-overflow: ellipsis;   padding-bottom: 0.1em;
+}
 .rate-choices { display: flex; justify-content: center; gap: 6px; margin-top: 20px; }
 .rate-choice { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 120px; padding: 10px 0; border: 0; border-radius: 18px; background: none; color: var(--text); cursor: pointer; }
 .rate-disc { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; color: #f2f4f8;

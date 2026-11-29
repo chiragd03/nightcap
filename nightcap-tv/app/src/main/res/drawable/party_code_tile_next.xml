@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The party code's next digit, on the Join screen: where the next number goes, in the lamp's light. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <corners android:radius="9dp" />
+    <solid android:color="#1FF6B73C" />
+    <stroke android:width="2dp" android:color="#F6B73C" />
+</shape>

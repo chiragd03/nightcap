@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -48,7 +49,8 @@ class TitleActivity : TvActivity() {
     private var focusedCard: String? = null
     /** The last change (Feed.changedAt) this page has caught up with. */
     private var seenChange = Feed.changedAt
-    private val adapter = SectionsAdapter(onFocus = ::showCard, onClick = ::open, onLongClick = ::cardMenu)
+    private val adapter = SectionsAdapter(onFocus = ::showCard, onClick = ::open, onLongClick = ::cardMenu,
+        together = ::togetherLabel, onTogether = ::watchTogether)
     private var page: Page? = null
     private var heroItem: Item? = null
     private var similarShown = false
@@ -370,7 +372,65 @@ class TitleActivity : TvActivity() {
         }
         actions += if (h.inList) Sheet.Action(R.drawable.ic_act_close, "Remove from My List") { setInList(h, false) }
         else Sheet.Action(R.drawable.ic_add, "Add to My List") { setInList(h, true) }
+        // (Last, so nothing above it moves; only where this server has a relay to start parties on, or hosting now.)
+        if (Party.canHost() && !card.upcoming) actions += Sheet.Action(R.drawable.ic_nav_party,
+            if (switching(card)) "Switch the party to this" else "Watch together") { watchTogether(section, card, ask = false) }
         Sheet.show(this, currentFocus, if (series) card.name else h.name, if (series) card.episode else h.facts, actions)
+    }
+
+    /** The "Watch together" pill beside an episodes row's heading (a film's Watch row too): its words for
+     *  the card the row is on, or null where there's none (no watch parties here, not out yet). */
+    private fun togetherLabel(section: Section, card: Card): String? {
+        val h = page?.header ?: return null
+        if (!Party.canHost() || section.kind != "episodes" || card.upcoming) return null
+        val parts = card.id.split(':')
+        if (h.type == "series" && parts.size != 3) return null
+        // (The party is already playing this one: nothing to start.)
+        if (playingNow(card)) return null
+        // (Hosting a party that's playing something else: this moves everyone, so it says so.)
+        if (switching(card)) return if (h.type == "series") "Switch the party to E${parts[2]}" else "Switch the party to this"
+        return if (h.type != "series") "Watch together" else "Watch E${parts[2]} together"
+    }
+
+    /** The party this TV is in is playing this very title. */
+    private fun playingNow(card: Card): Boolean {
+        val st = Party.state ?: return false
+        val h = page?.header ?: return false
+        val id = if (h.type == "series") card.id else h.id
+        return st.ended == null && st.snap?.open == true && st.snap.title.optString("id") == id
+    }
+
+    /** Hosting a started party on another title: picking this one moves everyone. */
+    private fun switching(card: Card): Boolean {
+        val st = Party.state ?: return false
+        val h = page?.header ?: return false
+        val id = if (h.type == "series") card.id else h.id
+        return st.ended == null && st.host && st.snap?.open == true && st.snap.title.optString("id") != id
+    }
+
+    private var switchArmedUntil = 0L
+    private var switchArmedFor: String? = null
+
+    /** A watch party for this film, or for this episode of the show. */
+    private fun watchTogether(section: Section, card: Card, ask: Boolean = true) {
+        val h = page?.header ?: return
+        val series = h.type == "series"
+        // (Already playing in the party: back to the party's room, nothing restarted.)
+        if (playingNow(card)) return startActivity(PartyActivity.room(this))
+        // (Moving a playing party: OK twice on the same card, as ending it is.)
+        if (ask && switching(card)) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now > switchArmedUntil || switchArmedFor != card.id) {
+                switchArmedUntil = now + 4_000
+                switchArmedFor = card.id
+                Notice.show(this, "Press OK again to switch everyone to this")
+                return
+            }
+            switchArmedUntil = 0
+        }
+        val episodeId = if (series) card.id.takeIf { it.count { c -> c == ':' } == 2 } else null
+        PartyActivity.watchTogether(this, h.type, episodeId ?: h.id, h.name,
+            if (series && episodeId != null) episodeLabel(card) ?: card.episode else null, h.backdrop, h.poster, h.facts)
     }
 
     /** A poster (More like this, an actor's titles, a Browse page): watched already, not for you, or on
@@ -571,6 +631,8 @@ class SectionsAdapter(
     private val onFocus: (Section, Card) -> Unit,
     private val onClick: (Section, Card) -> Unit,
     private val onLongClick: (Section, Card) -> Unit = { _, _ -> },
+    private val together: (Section, Card) -> String? = { _, _ -> null },
+    private val onTogether: (Section, Card) -> Unit = { _, _ -> },
 ) : RecyclerView.Adapter<SectionsAdapter.SectionHolder>() {
 
     private var sections: List<Section> = emptyList()
@@ -626,6 +688,24 @@ class SectionsAdapter(
         private val cards: RecyclerView = view.findViewById(R.id.cards)
         private var section: Section? = null
         private var lastFocused = 0
+        /** "Watch together" beside the heading: shown while this row has focus, Up from a card reaches it. */
+        private val togetherPill = TextView(view.context).apply {
+            val dp = resources.displayMetrics.density
+            gravity = android.view.Gravity.CENTER
+            isFocusable = true
+            visibility = View.INVISIBLE
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+            fontVariationSettings = "'wght' 700"
+            setPadding((16 * dp).toInt(), 0, (18 * dp).toInt(), 0)
+            setBackgroundResource(R.drawable.pill_bg_outlined)
+            val colors = context.getColorStateList(R.color.nav_item_fg)
+            setTextColor(colors)
+            compoundDrawablePadding = (6 * dp).toInt()
+            setCompoundDrawablesRelative(context.getDrawable(R.drawable.ic_nav_party)?.mutate()?.apply {
+                setBounds(0, 0, (14 * dp).toInt(), (14 * dp).toInt())
+                setTintList(colors)
+            }, null, null, null)
+        }
         private val cardsAdapter = object : RecyclerView.Adapter<CardHolder>() {
             override fun getItemCount() = section?.cards?.size ?: 0
             override fun getItemViewType(position: Int) = when (section?.kind) {
@@ -650,12 +730,60 @@ class SectionsAdapter(
             cards.itemAnimator = InPlace.animator()
             cards.adapter = cardsAdapter
             view.remembered = { cards.findViewHolderForAdapterPosition(lastFocused)?.itemView }
+            // (The heading and the pill share a line. Rows that can have the pill keep its room always, so
+            // nothing moves when it shows; other rows are as before.)
+            val dp = view.resources.displayMetrics.density
+            val titleParams = title.layoutParams as LinearLayout.LayoutParams
+            view.removeView(title)
+            val header = LinearLayout(view.context).apply {
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            header.addView(title, LinearLayout.LayoutParams(-2, -2).apply { marginStart = titleParams.marginStart })
+            header.addView(togetherPill, LinearLayout.LayoutParams(-2, (30 * dp).toInt()).apply {
+                marginStart = (16 * dp).toInt(); topMargin = (3 * dp).toInt(); bottomMargin = (3 * dp).toInt()
+            })
+            view.addView(header, 0, LinearLayout.LayoutParams(-1, -2))
+            togetherPill.setOnFocusChangeListener { v, focused ->
+                if (focused) title.setTextColor(v.context.getColor(R.color.text))
+                // (Not hidden while a popup it opened is up ("Starting the party"): focus comes back to it after.)
+                else v.post { if (!itemView.hasFocus()) title.setTextColor(v.context.getColor(R.color.muted)); if (!Sheet.open) showTogether() }
+            }
+            togetherPill.setOnClickListener { section?.let { s -> s.cards.getOrNull(lastFocused)?.let { onTogether(s, it) } } }
+            togetherPill.setOnKeyListener { _, keyCode, event ->
+                when (keyCode) {
+                    // (Down: back to the card it was for. Left/Right: nothing beside it.)
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) cards.findViewHolderForAdapterPosition(lastFocused)?.itemView?.requestFocus()
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                    else -> false
+                }
+            }
         }
+
+        /** The pill shows while this row has focus, with the words for the card it's on. */
+        private fun showTogether() {
+            val s = section
+            val c = s?.cards?.getOrNull(lastFocused)
+            val label = if (s != null && c != null && itemView.hasFocus()) together(s, c) else null
+            if (label != null) {
+                togetherPill.text = label
+                togetherPill.visibility = View.VISIBLE
+            } else if (!togetherPill.hasFocus()) togetherPill.visibility = if (togetherRow) View.INVISIBLE else View.GONE
+        }
+
+        /** This row can show the pill (an episodes row, or a film's Watch row, where parties are on). */
+        private var togetherRow = false
 
         fun bind(s: Section) {
             section = s
             title.text = s.title
             lastFocused = 0
+            togetherRow = s.kind == "episodes" && Party.canHost()
+            togetherPill.visibility = if (togetherRow) View.INVISIBLE else View.GONE
             cardsAdapter.notifyDataSetChanged()
         }
 
@@ -680,7 +808,14 @@ class SectionsAdapter(
                     if (focused) {
                         lastFocused = bindingAdapterPosition
                         card?.let { onFocus(section!!, it) }
-                    }
+                        showTogether()
+                    } else v.post { showTogether() }
+                }
+                // (Up from a card: the row's "Watch together" pill first, when it shows.)
+                view.setOnKeyListener { _, keyCode, event ->
+                    if (keyCode != KeyEvent.KEYCODE_DPAD_UP || togetherPill.visibility != View.VISIBLE) return@setOnKeyListener false
+                    if (event.action == KeyEvent.ACTION_DOWN) togetherPill.requestFocus()
+                    true
                 }
                 view.setOnClickListener { card?.let { onClick(section!!, it) } }
                 view.setOnLongClickListener { card?.let { onLongClick(section!!, it) }; true }

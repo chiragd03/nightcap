@@ -24,7 +24,7 @@ func TestSmallWindow(t *testing.T) {
 	s := savedServer{Name: "Home", Slug: "home", Where: "docker", Mode: "home", Dir: "/x/home", Address: "http://localhost:7171", Image: "img", Created: time.Now()}
 	sm := serverModel(t, s)
 	sm, _ = sm.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	sm, _ = sm.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"aiostreams", "running", "healthy", 0}, {"server", "running", "healthy", 0}}, answers: true, households: 2}})
+	sm, _ = sm.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"server", "running", "healthy", 0}}, answers: true, households: 2}})
 	sm = press(sm, "down", "down", "down", "down", "down", "down")
 	if v := snapAt(t, sm, "small-server", 80, 24); !strings.Contains(v, "┃") {
 		t.Error("Server: the chosen action isn't in view")

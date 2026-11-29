@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Never carried to another device: the watch party's prefs hold this TV's own seat in a party (its
+     session) and host rights. A copy on a second TV would make both take the same seat, and push each
+     other out for good. (Cloud backup is off anyway: allowBackup is false. This covers a device-to-device
+     transfer, which allowBackup no longer stops from Android 12.) -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="party.xml" />
+        <exclude domain="sharedpref" path="party.hosts.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="party.xml" />
+        <exclude domain="sharedpref" path="party.hosts.xml" />
+    </device-transfer>
+</data-extraction-rules>

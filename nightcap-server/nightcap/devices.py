@@ -36,7 +36,8 @@ def households():
 def join(household=None, code=None, name=None, kind="tv", install=None, who=""):
     """Adds a device to a household, by an invite's code (used up as it joins: see accounts.py) or,
     on a server that allows it, by the household's id. Returns ({"id", "name"}, the device's key);
-    the key is shown this once and only its hash kept. The invite's name, if it has one, is the
+    the key is shown this once and only its hash kept; with "madeRoom": the name of a long-unused browser
+    removed to make room for it (see store._free_slot). The invite's name, if it has one, is the
     device's name. [install]: an id the device keeps (the TV's survives reinstalling the app);
     joining again with it replaces the device's old entry, whose key stops working. [who]: the
     address asking (wrong codes are counted by it)."""
@@ -44,16 +45,19 @@ def join(household=None, code=None, name=None, kind="tv", install=None, who=""):
     name = " ".join(str(name or "").split())[:S.names.device] or None
     install_hash = _hash(f"install:{install}") if install else None
     try:
-        found, old = _join(household, code, key, name, kind, install_hash, who)
+        found, old, made_room = _join(household, code, key, name, kind, install_hash, who)
     except store.TooManyDevices as e:
         # (The invite isn't used up: it was taken back with the device.)
         raise Forbidden(f"This household has its most devices ({e.args[0]}): the admin can remove one in Settings")
     except store.OtherKind as e:
         # (Nor here: a device's own code, typed on another kind of device, still works on its own.)
         raise Forbidden(f"This code is for a {'TV' if e.args[0] == 'tv' else 'browser'}: use it there")
-    if old:
-        cache.drop(f"device:{old}")
-    return {"id": str(found["id"]), "name": found["name"]}, key
+    # (Its old key, and a long-unused browser's removed to make room: refused at once.)
+    for gone in old:
+        _forget(gone)
+    if made_room:
+        log.info("%s was removed from %s to make room", made_room, found["name"])
+    return {"id": str(found["id"]), "name": found["name"], **({"madeRoom": made_room} if made_room else {})}, key
 
 
 def _join(household, code, key, name, kind, install_hash, who):
@@ -69,8 +73,8 @@ def _join(household, code, key, name, kind, install_hash, who):
         found = store.account(household)
         if not found:
             raise NotFound("No such household")
-        _, old = store.add_device(found["id"], _hash(key), name, kind, install_hash)
-        return found, old
+        _, old, made_room = store.add_device(found["id"], _hash(key), name, kind, install_hash)
+        return found, old, made_room
     raise Forbidden("This server needs a join code")
 
 
@@ -158,6 +162,15 @@ def rename(account_id, device_id, name):
         raise ValueError(f"A device's name needs 1 to {S.names.device} characters")
     if not store.rename_device(account_id, device_id, name):
         raise NotFound("No such device")
+
+
+def remove_unused(account_id, days, keep):
+    """Removes the household's devices not used for [days] (never [keep], the one asking, nor one with a
+    code of its own waiting to be used): their keys stop working at once. Their names."""
+    removed = store.remove_unused_devices(account_id, days, keep)
+    for _, key_hash in removed:
+        _forget(key_hash)
+    return [name for name, _ in removed]
 
 
 def remove(account_id, device_id):

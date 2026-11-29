@@ -10,13 +10,17 @@ import * as keyboard from './keyboard'
 import { keyOf, type Key } from './keys'
 import { showPending } from './ui/Notice'
 
-type Entry = { id: number; node: ReactNode; state: 'in' | 'back-in' | 'shown' | 'leaving' | 'closing'; plain?: boolean }
+type Entry = { id: number; node: ReactNode; state: 'in' | 'back-in' | 'shown' | 'leaving' | 'closing'; plain?: boolean; tag?: string }
 
 type Nav = {
   /** Opens a screen on top. [plain]: a crossfade instead of the grow-in (Who's watching → Home). */
   push(node: ReactNode, plain?: boolean): void
   /** Closes the screen on top (Back, when nothing on it took the key). */
   pop(): void
+  /** The one screen with this [tag] (the party's): brought back, closing the screens over it, if it's open;
+   * else opened on top (an Android activity opened with CLEAR_TOP | SINGLE_TOP). Brought back, it's given
+   * [node] (the same screen kept, its props new: onNewIntent). */
+  bring(tag: string, node: ReactNode): void
   /** The screen on top swapped for another (the next episode's player): Back from it goes to the
    * screen underneath. */
   replace(node: ReactNode): void
@@ -126,6 +130,22 @@ export function NavProvider({ first, atRoot, children }: { first: ReactNode; atR
     })
   }, [])
 
+  const bring = useCallback((tag: string, node: ReactNode) => {
+    setStack(s => {
+      const live = s.filter(e => e.state !== 'closing')
+      const at = live.findIndex(e => e.tag === tag)
+      const under = live[live.length - 1]
+      if (at < 0) {
+        if (under) focusOf.current.set(under.id, document.activeElement as HTMLElement | null)
+        return [...live.map(e => (e === under ? { ...e, state: 'leaving' as const } : e)), { id: nextId++, node, state: 'in', tag }]
+      }
+      // (Given the new node: the same screen, told how it was opened again (onNewIntent).)
+      if (at === live.length - 1) return [...live.slice(0, at), { ...under, node }]
+      // (The screens over it close (only the one in front seen closing); it comes back as it was left.)
+      return [...live.slice(0, at), { ...live[at], node, state: 'back-in' as const }, { ...under, state: 'closing' as const }]
+    })
+  }, [])
+
   const replace = useCallback((node: ReactNode) => {
     setStack(s => {
       const live = s.filter(e => e.state !== 'closing')
@@ -177,7 +197,7 @@ export function NavProvider({ first, atRoot, children }: { first: ReactNode; atR
   }, [topId])
 
   const depth = stack.filter(e => e.state !== 'closing').length
-  const nav = useMemo(() => ({ push, pop, replace, reset, popToRoot, depth, topId }), [push, pop, replace, reset, popToRoot, depth, topId])
+  const nav = useMemo(() => ({ push, pop, bring, replace, reset, popToRoot, depth, topId }), [push, pop, bring, replace, reset, popToRoot, depth, topId])
 
   // The one key listener.
   const latest = useRef({ topId, depth, pop, atRoot })

@@ -18,7 +18,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from . import cache, livetv, sources, store
+from . import cache, livetv, store
 from .config import S, SERVER_NAME
 from .errors import NotFound
 
@@ -52,7 +52,8 @@ OTHER = {"account_secrets": "decrypted, saved again under the new server's key",
          "wrong_tries": "wrong join codes and owner keys, kept minutes",
          "invites": "their codes are keyed to this server's SECRETS_KEY: the owner makes new ones there",
          "schema_applied": "the server's own note of which table setup it applied, not a household's",
-         "own_aiostreams": "the template the server's owner chose, not a household's",
+         # (A household's own party relays are in its account's settings, and move with them.)
+         "party_relay": "the server's own party relay, set on the owner's page, not a household's",
          "ai_picks": "the AI's answers, kept a few months for this server's recommendations"}
 
 
@@ -171,24 +172,9 @@ def import_file(locked, password, replace=(), check=False):
                          WHERE id = %s""", (h["id"],))
             # Its sources and keys in the same go: all of the household comes in, or none of it.
             s = h["secrets"]
-            # Its setup in the other server's own AIOStreams isn't here: it's made again here from its
-            # debrid keys, once the import is in (below).
-            setup = s.get("aiostreams_setup")
-            if setup:
-                s = {**s, "aiostreams_setup": None,
-                     "aiostreams_url": None if s.get("aiostreams_url") == setup.get("url") else s.get("aiostreams_url")}
             # (A household that never set any is left without, as it was.)
-            if any(s.get(k) for k in ("aiostreams_url", "subtitle_urls", "stream_urls", "ai_api_key",
-                                      "debrid_keys", "livetv_urls")):
+            if any(s.get(k) for k in ("subtitle_urls", "stream_urls", "ai_api_key", "livetv_urls")):
                 store.save_secrets(h["id"], s, conn=c)
-    # Households with debrid keys get their setup in this server's own AIOStreams (if it runs one). An
-    # AIOStreams that doesn't answer now isn't the import's failure: the admin saves a key again later.
-    for h in households:
-        if (str(h["id"]) not in here or str(h["id"]) in chosen) and (h["secrets"].get("debrid_keys") or {}):
-            try:
-                sources.resync(h["id"])
-            except Exception:
-                log.exception("Couldn't make the AIOStreams setup of an imported household")
     # Nothing the server kept in memory about the old ones may outlive them (a removed device's key,
     # an old profile's pages, the old sources).
     for a, was in old.items():
@@ -197,7 +183,8 @@ def import_file(locked, password, replace=(), check=False):
         for p in was["profiles"]:
             cache.drop_prefix(f"{p}|")
         cache.drop(f"addons:{a}")
-        cache.memory.drop_prefix(f"play:{a}:")
+        cache.memory.drop_prefix(f"addon:{a}:")
+        cache.memory.drop_prefix(f"addonsubs:{a}:")
         livetv.forget(a)
     return [{**row, "status": "replaced" if row["id"] in chosen else "skipped" if row["here"] else "created",
              "replaced": row["id"] in chosen} for row in listing]

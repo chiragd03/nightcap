@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- (A party server not answering is told apart from no internet at all.) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Installs its own updates (Updater): Android asks the viewer to confirm each one. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Open Nightcap when the TV starts (BootReceiver); opening it from there needs overlay rights. -->
@@ -31,6 +33,7 @@
     <application
         android:name=".NightcapApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:banner="@drawable/banner"
         android:icon="@mipmap/ic_launcher"
         android:label="Nightcap"
@@ -98,6 +101,12 @@
             android:exported="false"
             android:screenOrientation="landscape"
             android:windowSoftInputMode="adjustNothing|stateHidden" />
+
+        <activity
+            android:name=".PartyActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+            android:exported="false"
+            android:screenOrientation="landscape" />
 
         <activity
             android:name=".LicencesActivity"

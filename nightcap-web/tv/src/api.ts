@@ -23,6 +23,10 @@ export class ServerError extends Error {
   /** The fetch's own TypeError when the server couldn't be reached at all (no connection), kept as an own
    * field: Error's `cause` needs Chrome 93. Never set for a timeout. */
   offline?: TypeError
+  /** When the server said to ask again (its Retry-After, in ms), if it did. */
+  retryAfterMs?: number
+  /** The answer's "reason", if it gave one (Live TV's 503: why it isn't ready). */
+  reason?: string
   constructor(message: string, status: number, offline?: TypeError) {
     super(message)
     this.status = status
@@ -38,12 +42,15 @@ export const CONNECT_WORDS: Words = {
   notNightcap: "That address answered, but it isn't a Nightcap server.",
 }
 
-/** [keepalive]: sent even as the page goes away (leaving the player, the TV put away). */
-type Opts = { method?: 'GET' | 'POST'; body?: unknown; timeout?: number; words?: Words; keepalive?: boolean }
+/** [keepalive]: sent even as the page goes away (leaving the player, the TV put away). [signal]: calls it off. */
+type Opts = { method?: 'GET' | 'POST'; body?: unknown; timeout?: number; words?: Words; keepalive?: boolean; signal?: AbortSignal }
+
+/** A Retry-After header's seconds, in ms (none, or not a number of seconds: undefined). */
+const retryAfterHeader = (v: string | null) => { const s = Number(v); return v && Number.isFinite(s) && s > 0 ? s * 1000 : undefined }
 
 /** A call's whole answer, whatever its status (a screen that needs an error's details: the admin
  * PIN's tries left). Throws only when nothing usable came back. */
-export async function request(path: string, opts: Opts = {}): Promise<{ ok: boolean; status: number; body: Record<string, unknown> }> {
+export async function request(path: string, opts: Opts = {}): Promise<{ ok: boolean; status: number; body: Record<string, unknown>; retryAfterMs?: number }> {
   const words = opts.words ?? APP_WORDS
   const headers: Record<string, string> = {}
   const key = store.deviceKey.get(), profile = store.currentProfile.get()
@@ -54,6 +61,8 @@ export async function request(path: string, opts: Opts = {}): Promise<{ ok: bool
 
   const abort = new AbortController()
   const timer = setTimeout(() => abort.abort(), opts.timeout ?? TIMEOUT.normal)
+  const callOff = () => abort.abort()
+  if (opts.signal) { if (opts.signal.aborted) abort.abort(); else opts.signal.addEventListener('abort', callOff) }
   let res: Response
   try {
     res = await fetch(path, {
@@ -66,6 +75,7 @@ export async function request(path: string, opts: Opts = {}): Promise<{ ok: bool
     throw new ServerError(words.unreachable, 0, !abort.signal.aborted && e instanceof TypeError ? e : undefined)
   } finally {
     clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', callOff)
   }
 
   if (res.headers.get('X-Join-Again')) forget()
@@ -77,15 +87,18 @@ export async function request(path: string, opts: Opts = {}): Promise<{ ok: bool
   let body: unknown
   try { body = await res.json() } catch { throw new ServerError(words.notNightcap, res.status) }
   if (!body || typeof body !== 'object') throw new ServerError(words.notNightcap, res.status)
-  return { ok: res.ok, status: res.status, body: body as Record<string, unknown> }
+  return { ok: res.ok, status: res.status, body: body as Record<string, unknown>, retryAfterMs: retryAfterHeader(res.headers.get('Retry-After')) }
 }
 
 /** A call's answer, or a ServerError with the server's words (or the screen's) when it failed. */
 export async function call<T>(path: string, opts: Opts = {}): Promise<T> {
-  const { ok, status, body } = await request(path, opts)
+  const { ok, status, body, retryAfterMs } = await request(path, opts)
   if (!ok) {
     const said = body.error
-    throw new ServerError(typeof said === 'string' && said ? said : `The server said no (${status}).`, status)
+    const e = new ServerError(typeof said === 'string' && said ? said : `The server said no (${status}).`, status)
+    if (retryAfterMs) e.retryAfterMs = retryAfterMs
+    if (typeof body.reason === 'string') e.reason = body.reason
+    throw e
   }
   return body as T
 }

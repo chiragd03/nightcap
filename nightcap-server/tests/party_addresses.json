@@ -1,0 +1,387 @@
+{
+ "about": "Party relay addresses: the server's rules (nightcap/party.py address) and the TV's safety check (API.md, Watch parties). accept: the one form, taken as it is by both (home as given). normalise: what the server turns into the one form. refuse: refused by the server; safety true: by the TV's check too.",
+ "accept": [
+  {
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "url": "https://party.example.com:8443",
+   "home": false
+  },
+  {
+   "url": "https://xn--bcher-kva.example.com",
+   "home": false
+  },
+  {
+   "url": "https://nightcap-party.someone.workers.dev",
+   "home": false
+  },
+  {
+   "url": "https://seven-words-here-now.trycloudflare.com",
+   "home": false
+  },
+  {
+   "url": "http://192.168.1.10:8787",
+   "home": true
+  },
+  {
+   "url": "http://192.168.1.10",
+   "home": true
+  },
+  {
+   "url": "http://10.0.0.2:8787",
+   "home": true
+  },
+  {
+   "url": "http://172.16.0.1:1",
+   "home": true
+  },
+  {
+   "url": "http://172.31.255.255:8787",
+   "home": true
+  },
+  {
+   "url": "http://[fd00::1]:8787",
+   "home": true
+  },
+  {
+   "url": "http://[fdab:cd::1]",
+   "home": true
+  }
+ ],
+ "normalise": [
+  {
+   "text": "HTTPS://Party.Example.COM:443/",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "  https://party.example.com  ",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "https://party.example.com.",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "https://party.example.com:08443",
+   "url": "https://party.example.com:8443",
+   "home": false
+  },
+  {
+   "text": "https://XN--BCHER-KVA.example.com",
+   "url": "https://xn--bcher-kva.example.com",
+   "home": false
+  },
+  {
+   "text": "HTTP://192.168.1.10:80/",
+   "url": "http://192.168.1.10",
+   "home": true
+  },
+  {
+   "text": "http://[FD00:0::0001]:8787",
+   "url": "http://[fd00::1]:8787",
+   "home": true
+  },
+  {
+   "text": "https://party.example.com/",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "HTTP://192.168.1.10",
+   "url": "http://192.168.1.10",
+   "home": true
+  },
+  {
+   "text": "https://Party.example.com",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "https://party.example.com:443",
+   "url": "https://party.example.com",
+   "home": false
+  },
+  {
+   "text": "http://192.168.1.10:80",
+   "url": "http://192.168.1.10",
+   "home": true
+  },
+  {
+   "text": "http://[FD00::1]",
+   "url": "http://[fd00::1]",
+   "home": true
+  },
+  {
+   "text": "http://[fd00:0::1]",
+   "url": "http://[fd00::1]",
+   "home": true
+  }
+ ],
+ "refuse": [
+  {
+   "text": "http://localhost:8787",
+   "safety": true
+  },
+  {
+   "text": "https://localhost",
+   "safety": true
+  },
+  {
+   "text": "http://127.0.0.1:8787",
+   "safety": true
+  },
+  {
+   "text": "http://127.9.9.9",
+   "safety": true
+  },
+  {
+   "text": "http://169.254.169.254",
+   "safety": true
+  },
+  {
+   "text": "http://[fe80::1]:8787",
+   "safety": true
+  },
+  {
+   "text": "http://100.64.0.1:8787",
+   "safety": true
+  },
+  {
+   "text": "http://0.0.0.0:8787",
+   "safety": true
+  },
+  {
+   "text": "http://[::1]:8787",
+   "safety": true
+  },
+  {
+   "text": "http://[::]:8787",
+   "safety": true
+  },
+  {
+   "text": "http://[::ffff:192.168.1.10]:8787",
+   "safety": true
+  },
+  {
+   "text": "http://[::ffff:127.0.0.1]",
+   "safety": true
+  },
+  {
+   "text": "http://[fc00::1]",
+   "safety": true
+  },
+  {
+   "text": "http://172.32.0.1",
+   "safety": true
+  },
+  {
+   "text": "http://172.15.255.255",
+   "safety": true
+  },
+  {
+   "text": "http://11.0.0.1",
+   "safety": true
+  },
+  {
+   "text": "http://8.8.8.8",
+   "safety": true
+  },
+  {
+   "text": "http://224.0.0.1",
+   "safety": true
+  },
+  {
+   "text": "http://255.255.255.255",
+   "safety": true
+  },
+  {
+   "text": "http://relay.example.com",
+   "safety": true
+  },
+  {
+   "text": "http://nas.lan:8787",
+   "safety": true
+  },
+  {
+   "text": "http://nas.local:8787",
+   "safety": true
+  },
+  {
+   "text": "https://nas.local",
+   "safety": true
+  },
+  {
+   "text": "https://nas.lan",
+   "safety": true
+  },
+  {
+   "text": "https://relay.localhost",
+   "safety": true
+  },
+  {
+   "text": "https://relay",
+   "safety": true
+  },
+  {
+   "text": "https://192.168.1.10",
+   "safety": true
+  },
+  {
+   "text": "https://8.8.8.8",
+   "safety": true
+  },
+  {
+   "text": "https://[2001:db8::1]",
+   "safety": true
+  },
+  {
+   "text": "https://[fd00::1]",
+   "safety": true
+  },
+  {
+   "text": "https://user:pw@party.example.com",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com@evil.example.org",
+   "safety": true
+  },
+  {
+   "text": "http://u@192.168.1.10:8787",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com/v1",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com?",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com#",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com:",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com:0",
+   "safety": true
+  },
+  {
+   "text": "https://party.example.com:65536",
+   "safety": true
+  },
+  {
+   "text": "https://",
+   "safety": true
+  },
+  {
+   "text": "party.example.com",
+   "safety": true
+  },
+  {
+   "text": "ftp://party.example.com",
+   "safety": true
+  },
+  {
+   "text": "wss://party.example.com",
+   "safety": true
+  },
+  {
+   "text": "ws://192.168.1.10",
+   "safety": true
+  },
+  {
+   "text": "https://party .example.com",
+   "safety": true
+  },
+  {
+   "text": "https://party\\.example.com",
+   "safety": true
+  },
+  {
+   "text": "http://[fd00::1%25eth0]:8787",
+   "safety": true
+  },
+  {
+   "text": "http://[fd00::1%eth0]",
+   "safety": true
+  },
+  {
+   "text": "http://192.168.001.010",
+   "safety": true
+  },
+  {
+   "text": "http://192.168.1",
+   "safety": true
+  },
+  {
+   "text": "http://0xc0.168.1.10",
+   "safety": true
+  },
+  {
+   "text": "http://192.168.1.10.",
+   "safety": true
+  },
+  {
+   "text": "http://fd00::1:8787",
+   "safety": true
+  },
+  {
+   "text": "https://router.home.arpa",
+   "safety": false
+  },
+  {
+   "text": "https://relay.internal",
+   "safety": false
+  },
+  {
+   "text": "https://relay.example",
+   "safety": false
+  },
+  {
+   "text": "https://relay.test",
+   "safety": false
+  },
+  {
+   "text": "https://a.123",
+   "safety": false
+  },
+  {
+   "text": "https://0x7f.1",
+   "safety": false
+  },
+  {
+   "text": "https://relay.example.com..",
+   "safety": false
+  },
+  {
+   "text": "https://a..example.com",
+   "safety": false
+  },
+  {
+   "text": "https://-a.example.com",
+   "safety": false
+  },
+  {
+   "text": "https://a-.example.com",
+   "safety": false
+  },
+  {
+   "text": "https://bücher.example.com",
+   "safety": false
+  },
+  {
+   "text": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com",
+   "safety": false
+  }
+ ]
+}

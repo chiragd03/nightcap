@@ -8,11 +8,12 @@ import Icon from './Icon'
 export type Status = 'testing' | 'ok' | 'bad' | 'warn' | undefined
 
 /** A source's mark: two letters on a disc whose colour comes from its name (steady). The second
- * is the next capital a little way in ("AIOStreams" AS, "DesiFlix" DF), so acronyms don't read "AI". */
+ * is the next capital a little way in ("AIOStreams" AS, "MyStreams" MS), so acronyms don't read "AI". */
 export function Mark({ name, big }: { name: string; big?: boolean }) {
-  const flat = name.replace(/\s+/g, '')
-  const second = flat.slice(3).match(/[A-Z]/)?.[0] ?? flat[1] ?? ''
-  const letters = flat.length <= 2 ? flat.toUpperCase() : (flat[0] + second).toUpperCase()
+  // (By characters, not UTF-16 units: a name with an emoji keeps it whole.)
+  const flat = Array.from(name.replace(/\s+/g, ''))
+  const second = flat.slice(3).find(c => /[A-Z]/.test(c)) ?? flat[1] ?? ''
+  const letters = flat.length <= 2 ? flat.join('').toUpperCase() : (flat[0] + second).toUpperCase()
   let h = 0
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360
   return <span className={`mark${big ? ' big' : ''}`} style={{ '--hue': h } as CSSProperties} aria-hidden>{letters}</span>

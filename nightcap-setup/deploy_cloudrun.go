@@ -14,7 +14,7 @@ import (
 )
 
 // Setting a server up on Google Cloud Run: the project made (if new) and put on its billing
-// account, Cloud Run turned on, AIOStreams' place in the database made, the service sent, waited
+// account, Cloud Run turned on, the service sent, waited
 // for, and asked whether it answers. Updating one: the newest server image sent, waited for, asked.
 
 func newCloudDeployer(p plan) *deployer {
@@ -22,7 +22,7 @@ func newCloudDeployer(p plan) *deployer {
 	dirFor := func(slug string) string { return filepath.Join(serversDir(), slug) }
 	b.slug = uniqueSlug(cloudServiceName(b.slug), dirFor, takenSlugs(false))
 	d := &deployer{dir: dirFor(b.slug), b: b, here: true, cloud: true, out: make(chan deployMsg, 64)}
-	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey, b.aioKey}
+	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey}
 	if cfg, err := pgx.ParseConfig(normalizeURL(p.db.url)); err == nil && cfg.Password != "" {
 		d.secrets = append(d.secrets, cfg.Password)
 	}
@@ -46,9 +46,6 @@ func (d *deployer) cloudSteps() []deployStep {
 	s := []deployStep{{title: "Checking Google Cloud"}}
 	s = append(s, deployStep{title: "Getting the project ready"})
 	s = append(s, deployStep{title: "Turning on Cloud Run"})
-	if d.b.plan.keys.ownAIO {
-		s = append(s, deployStep{title: "Making the stream finder's database"})
-	}
 	return append(s, deployStep{title: "Writing the files"}, deployStep{title: "Sending it to Google"},
 		deployStep{title: "Starting Nightcap"}, deployStep{title: "Checking it answers"})
 }
@@ -150,44 +147,17 @@ func (d *deployer) runCloud(ctx context.Context, step func(string, func() (strin
 		d.cs.number, err = gcloud(ctx, "projects", "describe", c.project, "--format=value(projectNumber)", as(c.account))
 		return "on", err
 	})
-	if ok && d.b.plan.keys.ownAIO {
-		ok = step("Making the stream finder's database", func() (string, error) {
-			wait, cancel := context.WithTimeout(ctx, time.Minute)
-			defer cancel()
-			if d.cs.aioRole == "" {
-				// (A user of its own: one already there, another server's or an old one, is left as
-				// it is, with its password; a fresh one is made, and the server sets households'
-				// sources up again in it.)
-				role, err := freeAIORole(wait, d.b.plan.db.url, aioRole(d.b.slug))
-				if err != nil {
-					return "", err
-				}
-				d.cs.aioRole = role
-			}
-			role, password := d.cs.aioRole, newSecret(32)
-			d.secrets = append(d.secrets, password)
-			var err error
-			if d.cs.aioDB, err = aioDatabaseURI(withTLS(d.b.plan.db.url), role, password); err != nil {
-				return "", err
-			}
-			return "its own user, " + role, makeAIODatabase(wait, d.b.plan.db.url, role, password)
-		})
-	}
 	ok = ok && step("Writing the files", func() (string, error) {
 		d.cloudURL = cloudPublicURL(service, d.cs.number, c.region)
 		server, err := amd64Image(ctx, d.b.image)
 		if err != nil {
 			return "", err
 		}
-		aio, err := amd64Image(ctx, cloudAIOImage)
-		if err != nil {
-			return "", err
-		}
-		d.cs.svc = d.b.cloudService(service, server, aio, d.cloudURL, d.cs.aioDB)
+		d.cs.svc = d.b.cloudService(service, server, d.cloudURL)
 		if err := os.MkdirAll(d.dir, 0o700); err != nil {
 			return "", err
 		}
-		env := append(d.b.serverEnv(), [2]string{"AIOSTREAMS_DATABASE_URI", d.cs.aioDB})
+		env := d.b.serverEnv()
 		for _, f := range []struct {
 			name, body string
 			mode       os.FileMode

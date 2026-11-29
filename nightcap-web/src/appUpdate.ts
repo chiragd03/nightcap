@@ -1,10 +1,13 @@
 // A new version of the app, after a deploy. The service worker (sw.template.js) is written for each
 // build; when a newer one takes over while this page runs an older build, the page offers "A new
 // version is ready" with Reload, or reloads by itself when nobody would notice: a browsing page
-// (Home, Shows, Movies, a title, Search), the tab hidden, nothing open over it and nothing being saved.
+// (Home, Shows, Movies, a title, Search), the tab hidden, nothing open over it, nothing being saved,
+// and no watch party held in this tab (a reload would drop its link to the room for a moment).
 
 import { useSyncExternalStore } from 'react'
 import { writing } from './waking'
+import { partyActive } from './party/lite'
+import { householdKey } from './signIns'
 
 /** This build's id (appWorker.ts puts it in the page; not in the code, so a file that hasn't changed
  * keeps its name from one build to the next). */
@@ -21,8 +24,8 @@ export const useNewVersion = () =>
 /** Where a reload loses nothing: the address says everything on the page. */
 const BROWSING = /^\/app\/(|shows|movies|search|title\/[^/]+\/[^/]+|person\/[^/]+|browse\/[^/]+)\/?$/
 
-/** A player's page is open (the film or Live TV's): nothing drawn over it. */
-export const playerOpen = () => /^\/app\/(watch|live\/watch)\//.test(location.pathname)
+/** A player's page is open (the film or Live TV's, or a live party's): nothing drawn over it. */
+export const playerOpen = () => /^\/app\/(watch\/|live\/watch\/|live\/party\/?$)/.test(location.pathname)
 
 let players = 0
 /** Marks a player as drawn while [on] (the film or Live TV's): the page isn't reloaded under it. */
@@ -31,21 +34,21 @@ export const playerShown = () => { players++; return () => { players-- } }
 export const playing = () => players > 0
 
 const quiet = () =>
-  document.visibilityState === 'hidden' && BROWSING.test(location.pathname) && writing() === 0 &&
+  document.visibilityState === 'hidden' && BROWSING.test(location.pathname) && writing() === 0 && !partyActive() &&
   !document.querySelector('[role="dialog"], [role="menu"], form.pin')
 
 function reloadIfQuiet() {
   if (!ready || !quiet()) return
   // (Back where it was after the reload: components/Scroll.)
-  try { sessionStorage.setItem('nightcap.scroll', JSON.stringify({ at: location.pathname + location.search, y: window.scrollY })) } catch { /* storage blocked */ }
+  try { sessionStorage.setItem(householdKey('scroll'), JSON.stringify({ at: location.pathname + location.search, y: window.scrollY })) } catch { /* storage blocked */ }
   location.reload()
 }
 
 /** Where the page was scrolled to before reloading for a new version, if it's this page. */
 export function takeScroll(): number | undefined {
   try {
-    const kept = JSON.parse(sessionStorage.getItem('nightcap.scroll') ?? 'null') as { at: string; y: number } | null
-    sessionStorage.removeItem('nightcap.scroll')
+    const kept = JSON.parse(sessionStorage.getItem(householdKey('scroll')) ?? 'null') as { at: string; y: number } | null
+    sessionStorage.removeItem(householdKey('scroll'))
     return kept && kept.at === location.pathname + location.search ? kept.y : undefined
   } catch { return undefined }
 }
@@ -88,10 +91,11 @@ export function watchVersions() {
 export const isChunkError = (e: unknown) =>
   e instanceof Error && /dynamically imported module|Importing a module script failed|error loading dynamically imported|Unable to preload/i.test(e.message)
 
-/** Reloads to fetch the new version's screens, once per build, never under a player. A new version
- * on its way (being installed) is waited for first, so the reload gets it, not this one again. */
+/** Reloads to fetch the new version's screens, once per build, never under a player nor in a watch
+ * party. A new version on its way (being installed) is waited for first, so the reload gets it, not
+ * this one again. */
 export async function reloadForChunks() {
-  if (playing()) return
+  if (playing() || partyActive()) return
   try {
     const key = 'nightcap.reloaded.' + BUILD
     if (sessionStorage.getItem(key)) return

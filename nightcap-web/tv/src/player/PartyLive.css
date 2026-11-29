@@ -1,0 +1,100 @@
+/* A live channel's watch party, as the Android TV's LivePartyViews (1rem = 1dp): notes top left (lower while
+   the name is up), the strip where the row was, the Back hint, the code card, the screens over the channel.
+   The panel and the toasts' look are PartyFilm.css's. Chromium 68: no flex gap, no inset. */
+
+.pl-notes { transition: transform 200ms; }
+.pl-notes.low { transform: translateY(100rem); }
+.pl-notes .pf-toast { min-height: 34rem; padding: 6rem 15rem; box-sizing: border-box; font-size: 13rem; }
+.pl-notes .pf-toast.with-face { padding-left: 6rem; }
+.pl-notes .pf-toast.with-face .pf-face { margin-right: 9rem; }
+.pl-sticky { animation: none; }
+
+/* The strip: where the row was, only while the controls are up. */
+.pl-strip { position: absolute; bottom: 40rem; left: 48rem; z-index: 5; display: flex; align-items: center; opacity: 0; transition: opacity 300ms; pointer-events: none; }
+.pl-strip.on { opacity: 1; transition-duration: 220ms; }
+.pl-strip b { margin-left: 10rem; font-size: 13rem; font-weight: 600; }
+.pl-strip .pf-face + .pf-face, .pl-strip .pl-more { margin-left: -7rem; }
+.pl-more { display: flex; align-items: center; justify-content: center; width: 24rem; height: 24rem; border-radius: 50%; background: #2a3346; box-shadow: 0 0 0 2rem #141b2a; font-size: 9.5rem; font-weight: 800; }
+.pf-face.away { opacity: 0.4; }
+
+/* The Back hint: "BACK  Press Back again to leave the party". */
+.pl-hint {
+  position: absolute;
+  bottom: 40rem;
+  left: 50%;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  padding: 7rem 17rem 7rem 8rem;
+  border-radius: 20rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+  transform: translateX(-50%);
+  animation: pf-fade 180ms both;
+}
+.pl-hint b { display: flex; align-items: center; height: 19rem; padding: 0 6rem; border-radius: 5rem; background: #f5f7fa; color: var(--ink); font-size: 8.5rem; font-weight: 800; letter-spacing: 0.06em; }
+.pl-hint span { margin-left: 9rem; font-size: 13.5rem; font-weight: 600; }
+
+/* A pill on the party's screens (38 high; the code card's Hide 36). */
+.pl-pill {
+  height: 38rem;
+  padding: 0 18rem;
+  border: 0;
+  border-radius: 15rem;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.043));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.14);
+  color: var(--text);
+  font: 700 12rem/1 'Hanken', sans-serif;
+  white-space: nowrap;
+}
+.pl-pill:focus { outline: none; background: rgba(255, 255, 255, 0.96); box-shadow: none; color: var(--ink); }
+
+/* The host's code over the channel. */
+.pl-code-dim { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 40; display: flex; align-items: center; justify-content: center; background: rgba(5, 7, 12, 0.55); animation: pf-fade 200ms both; }
+.pl-code {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 23rem 32rem 22rem;
+  border-radius: 24rem;
+  background: linear-gradient(180deg, rgba(24, 32, 48, 0.9), rgba(12, 17, 28, 0.88));
+  box-shadow: inset 0 0 0 0.8rem rgba(255, 255, 255, 0.18);
+}
+.pl-tiles { display: flex; margin: 13rem 0 12rem; }
+.pl-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 50rem;
+  height: 68rem;
+  border-radius: 9rem;
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.16);
+  font: 800 50rem/1 'Big Shoulders', sans-serif;
+  font-feature-settings: 'tnum';
+}
+.pl-tile + .pl-tile { margin-left: 7rem; }
+.pl-tile.gap { margin-left: 21rem; }
+.pl-code-hint { margin: 0; color: #b4bccb; font-size: 13.5rem; font-weight: 500; }
+.pl-relay { width: 349rem; margin: 4rem 0 0; color: #b4bccb; font-size: 9.5rem; font-weight: 500; text-align: center; word-wrap: break-word; }
+.pl-code .pl-pill { height: 36rem; margin-top: 18rem; }
+
+/* A screen over the channel: joining, Can't play here, offline. */
+.pl-center { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+.pl-logo { display: flex; align-items: center; justify-content: center; width: 96rem; height: 96rem; margin-bottom: 20rem; overflow: hidden; border-radius: 22rem; box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.14); }
+.pl-logo.dim { opacity: 0.55; }
+.pl-logo img { max-width: 72%; max-height: 72%; }
+.pl-logo b { font: 800 30rem/1 'Big Shoulders', sans-serif; }
+.pl-head { margin: 8rem 0 0; font: 800 40rem/1 'Big Shoulders', sans-serif; }
+.pl-tuning { margin: 4rem 0 0; color: #b4bccb; font-size: 15rem; font-weight: 500; }
+.pl-spin { width: 26rem; height: 26rem; margin-top: 18rem; border: 3rem solid rgba(255, 255, 255, 0.12); border-top-color: var(--lamp); border-radius: 50%; box-sizing: border-box; animation: pf-spin 0.9s linear infinite; }
+.pl-body { max-width: 560rem; margin: 10rem 0 0; color: #b4bccb; font-size: 14rem; font-weight: 500; line-height: 1.45; white-space: pre-line; }
+.pl-trying { margin: 24rem 0 0; color: var(--muted); font-size: 12.5rem; font-weight: 600; }
+.pl-faces { display: flex; align-items: center; margin-top: 22rem; color: #b4bccb; font-size: 12.5rem; font-weight: 600; }
+.pl-faces .pf-face + .pf-face { margin-left: -8rem; }
+.pl-faces > span:last-child { margin-left: 10rem; }
+.pl-buttons { display: flex; margin-top: 24rem; }
+.pl-buttons .pl-pill + .pl-pill { margin-left: 12rem; }
+.pl-first-wrap { margin-top: 14rem; }
+.pl-center > .pl-pill { margin-top: 24rem; }
+body.asleep .pl-spin { animation-play-state: paused; }

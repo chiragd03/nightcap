@@ -158,7 +158,7 @@ class HomeActivity : TvActivity() {
         pending?.let { pending = null; apply(it, focused?.let { (row, item) -> row.id to item.id }) }
         val listEdits = myListEdits()
         // (And a save that lands while Home's in front: Back pressed before it was done.)
-        Feed.onChange = ::catchUpMyList
+        Feed.onChange = ::catchUp
         focused?.let { (row, item) -> hero.show(row, item) }
         widgets.start()
         glassTicker?.let { handler.removeCallbacks(it); handler.post(it) }
@@ -178,7 +178,7 @@ class HomeActivity : TvActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (Feed.onChange == ::catchUpMyList) Feed.onChange = null
+        if (Feed.onChange == ::catchUp) Feed.onChange = null
         handler.removeCallbacks(retry)
         hero.pause()
         widgets.stop()
@@ -275,6 +275,7 @@ class HomeActivity : TvActivity() {
             }
             "settings" -> startActivity(SettingsActivity.intent(this))
             "live" -> startActivity(LiveActivity.intent(this))
+            "party" -> Nav.open(this, "party")
         }
     }
 
@@ -403,7 +404,10 @@ class HomeActivity : TvActivity() {
                     if (isFinishing || who != Profiles.currentId) return@runOnUiThread
                     if (fresh != null) {
                         setupRetryMs = SETUP_RETRY_FIRST_MS
-                        deliver(fresh, null, startedAt)
+                        // (Asked for a change made elsewhere (an episode finished, a title watched): shown
+                        // as it comes, the viewer's row too, focus kept where it is now. A Home that's
+                        // just newer is shown without moving what they're on.)
+                        deliver(fresh, keepFocus?.let { focusedIds() ?: it }, startedAt)
                     }
                     // A first Home still being set up: asked again, less often each time, not left
                     // "Setting up…" for good.
@@ -654,11 +658,18 @@ class HomeActivity : TvActivity() {
         return true
     }
 
-    /** A change saved while Home's in front: a My List one from another screen is shown now. */
-    private fun catchUpMyList() {
-        if (!myListEdits()) return
+    /** A change saved while Home's in front: a My List one from another screen is shown now; any other
+     *  (a player's last save landing just after Back: an episode finished) asks for Home again. */
+    private fun catchUp() {
+        if (myListEdits()) {
+            seenChange = Feed.changedAt
+            refresh(keepFocus = focusedIds() ?: ("" to ""), afterEdit = true)
+            return
+        }
+        // (Home's own change, being saved: its own refresh follows, and has this one too.)
+        if (changesSaving > 0 || Feed.changedAt <= seenChange) return
         seenChange = Feed.changedAt
-        refresh(keepFocus = focusedIds() ?: ("" to ""), afterEdit = true)
+        refresh(keepFocus = focusedIds() ?: ("" to ""))
     }
 
     /** Takes a title out of one row (in place); the row goes if it's left empty. */

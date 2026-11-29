@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && vite build -c vite.tv.config.ts",
+    "build:extension": "node scripts/build-extension.mjs",
+    "check:public": "node scripts/check-public-build.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
     "dev:tv": "vite -c vite.tv.config.ts",

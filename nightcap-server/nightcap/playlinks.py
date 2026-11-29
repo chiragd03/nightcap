@@ -11,8 +11,7 @@ only let in when the link it opened redirects once, straight to the file. A link
 answers 410 with X-Link-Expired: the player renews its token (renew: the same links, no new lookup) and carries on where it was.
 
 A link answers 503 with Retry-After when it may work in a moment, so the player waits instead of
-trying another file: Nightcap's own AIOStreams still starting after a cold start (Starting), or the
-debrid service busy (a 429 or 5xx: Busy). It answers 502 only when the file is gone. And a few
+trying another file: the add-on or the service behind it busy (a 429 or 5xx: Busy). It answers 502 only when the file is gone. And a few
 megabytes where a film should be is an add-on's error clip ("Unexpected provider response"): gone.
 "?fresh=1" asks the add-on again instead of using where it led last (a debrid link that died).
 
@@ -40,7 +39,6 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from . import linkstate, store
 from .config import S
-from . import own_aiostreams
 from .http import CheckedHTTPHandler, CheckedHTTPSHandler
 
 log = logging.getLogger(__name__)
@@ -55,9 +53,6 @@ RESOLVED_S = S.advanced.timeouts.link_resolved_minutes * 60
 RESOLVE_TIMEOUT_S = S.advanced.timeouts.link_resolve_seconds
 # Redirects followed to reach the file (AIOStreams → the debrid service → its file server is two).
 MAX_HOPS = S.advanced.timeouts.link_max_hops
-# How long a link waits for Nightcap's own AIOStreams to start (it takes 30-40 s after a cold start)
-# before answering "starting": well under the players' 30 s, which they start only once it's answered.
-STARTING_WAIT_S = 10
 # A file smaller than this isn't a film or an episode: an add-on's error clip.
 SMALLEST_FILE = 50 * 1000 * 1000
 # Expired links are kept this long, so a long pause renews its token instead of looking again.
@@ -71,10 +66,6 @@ class Expired(Exception):
 class Unavailable(Exception):
     """The add-on didn't hand over the file (an error, or no answer): its own link is never given
     out instead."""
-
-
-class Starting(Unavailable):
-    """Nightcap's own AIOStreams isn't up yet (a cold start): it will be in a moment."""
 
 
 class Busy(Unavailable):
@@ -146,25 +137,54 @@ def stream_key(s):
     return hmac.new(_key_secret(), basis.encode(), hashlib.sha256).hexdigest()[:24]
 
 
-def issue(answer, account_id, device_id, base):
+def issue(answer, account_id, device_id, base, token=None):
     """[answer] (a play answer) with its stream and subtitle links swapped for this device's
-    playback links under [base] ("https://host"). The real ones are kept, encrypted."""
+    playback links under [base] ("https://host"). The real ones are kept, encrypted. [token]: a player
+    asking again with the token its first answer gave ("linksToken"): the same token, the links it has
+    keep their numbers and what's new is added after them (one token for the whole play, so renew and the
+    links already handed out keep working). A token that isn't this device's, or has expired: a new one."""
     streams, subs = answer.get("streams") or [], answer.get("subtitles") or []
     # (A YouTube video has no link: the app plays it by its id.)
     # (A "direct" stream, one a device opens itself as Live TV's optional extension says, is kept
     # as {"u", "d"}: its link isn't followed here, only sent on, with the query the device adds.)
-    kept = ([_entry(s) for s in streams if s.get("url")] + [{"u": s["url"]} for s in subs])
-    if not kept:
+    fresh = ([_entry(s) for s in streams if s.get("url")] + [{"u": s["url"]} for s in subs])
+    # (Nothing to number, and no add-on still answering: nothing to keep. With some still answering, a token
+    # all the same: the player asks again with it.)
+    if not fresh and not answer.get("pending"):
         return answer
-    token = secrets.token_urlsafe(24)
     runtime = (answer.get("runtimeMs") or 0) // 1000
     lasts = max(LEAST_S, runtime + EXTRA_S)
-    row = {"v": answer.get("id"), "l": kept}
-    store.add_play_links(_hash(token), account_id, device_id, json.dumps(row), lasts)
-    numbers = iter(range(len(kept)))
-    at = lambda: f"{base}/s/{token}/{next(numbers)}"
+    numbers = []
+
+    def add(raw):
+        vid, kept = links(raw)
+        if vid != answer.get("id"):
+            return None
+        # (A stream by its file's key, a subtitle by its own link.)
+        where = {("k", e["k"]) if e.get("k") else ("u", e["u"]): n for n, e in enumerate(kept)}
+        numbers.clear()
+        for e in fresh:
+            k = ("k", e["k"]) if e.get("k") else ("u", e["u"])
+            if k not in where:
+                where[k] = len(kept)
+                kept.append(e)
+            elif e.get("k"):
+                # (The newest link for a file already given a number: links change from one lookup to the next.)
+                kept[where[k]] = e
+            numbers.append(where[k])
+        return json.dumps({"v": vid, "l": kept})
+    changed = store.change_play_links(_hash(token), account_id, device_id, add) if token else None
+    if changed is not None:
+        expires = changed[1]
+    else:
+        token = secrets.token_urlsafe(24)
+        store.add_play_links(_hash(token), account_id, device_id, json.dumps({"v": answer.get("id"), "l": fresh}), lasts)
+        numbers = list(range(len(fresh)))
+        expires = None
+    numbered = iter(numbers)
+    at = lambda: f"{base}/s/{token}/{next(numbered)}"
     # When they stop working, so the player (libVLC can't see a 410) asks for new ones before then.
-    return {**answer, "linksExpireAt": int((time.time() + lasts) * 1000),
+    return {**answer, "linksExpireAt": expires or int((time.time() + lasts) * 1000), "linksToken": token,
             "streams": [{**{k: v for k, v in s.items() if k != "direct"}, "url": at()} if s.get("url") else s
                         for s in streams],
             "subtitles": [{**s, "url": at()} for s in subs]}
@@ -213,18 +233,19 @@ def _recalled(k):
     return hit[1] if hit and time.time() - hit[0] < RESOLVED_S else None
 
 
-def resolve(token, n, query="", account=None, newer=False, guess=False):
+def resolve(token, n, query="", account=None, newer=False, guess=False, fresh=False):
     """Where playback link [n] of [token] leads now (see where)."""
-    return where(token, n, query, account, newer, guess)[0]
+    return where(token, n, query, account, newer, guess, fresh)[0]
 
 
-def where(token, n, query="", account=None, newer=False, guess=False):
+def where(token, n, query="", account=None, newer=False, guess=False, fresh=False):
     """Where playback link [n] of [token] leads now: the address the add-on redirects to (or the
     add-on's own address, if it serves the file itself); for a direct one, its own address with
     [query] (what the device added to the link) added. With [account], only a link of that
     household's. [newer]: the player understands busy and refused answers given from memory (X-Where:
     2); [guess]: a header read or an audio check, not a file being opened. (address, whether it's a
-    direct link). Raises Expired, or Unavailable (one of its kinds)."""
+    direct link). [fresh]: followed again, not where it led last (as ?fresh=1 asks). Raises Expired, or
+    Unavailable (one of its kinds)."""
     h = _hash(token)
     row = store.play_link_row(h, account)
     if row is None:
@@ -239,7 +260,7 @@ def where(token, n, query="", account=None, newer=False, guess=False):
     if entry.get("d"):
         url = entry["u"]
         return (url + ("&" if "?" in url else "?") + query if query else url), True
-    fresh = "fresh" in parse_qs(query)
+    fresh = fresh or "fresh" in parse_qs(query)
     # A subtitle's, or a file with no debrid service: by its token and place.
     if not entry.get("k") or not entry.get("s"):
         hit = None if fresh else _recalled((h, n))
@@ -267,7 +288,7 @@ def where(token, n, query="", account=None, newer=False, guess=False):
         waiting = _inflight.get(k)
         mine = None if waiting else _inflight.setdefault(k, _Pending())
     if waiting is not None:
-        if waiting.done.wait(RESOLVE_TIMEOUT_S + STARTING_WAIT_S):
+        if waiting.done.wait(RESOLVE_TIMEOUT_S):
             if waiting.error is not None:
                 raise waiting.error
             return waiting.target, False
@@ -334,10 +355,12 @@ def _follow(url, follow=None):
     its /static/ clips) are told apart by name; a host's own refusal by its status. [follow]: what the
     follow is for (its household, service, type), so a busy service and a refused account are
     remembered for the right one. Raises Unavailable (plain: not this file now), Gone, Preparing,
-    Refused, Busy or Starting."""
+    Refused or Busy."""
     started = time.monotonic()
     deadline = started + RESOLVE_TIMEOUT_S
     hops = 0
+    # (The add-on's own host: its answers, and its redirects to its own clips, are the add-on speaking.)
+    home = _host(url)
     while hops <= MAX_HOPS:
         req = Request(url, headers={"User-Agent": "Nightcap", "Range": "bytes=0-0"})
         try:
@@ -357,28 +380,22 @@ def _follow(url, follow=None):
                 log.info("A playback link answered %s", e.code)
                 if e.code == 429 or e.code >= 500:
                     raise Busy()
-                raise Gone() if e.code in (401, 403, 404, 410) and not _own(url) else Unavailable()
-            came_from_ours = _own(url)
+                # (The add-on itself refusing isn't the file gone: where it leads is.)
+                raise Gone() if e.code in (401, 403, 404, 410) and _host(url) != home else Unavailable()
+            came_from_addon = _host(url) == home
             url = urljoin(url, location)
-            # (Only Nightcap's own AIOStreams sending the player to its own clip: another add-on's redirect
-            # to that address isn't AIOStreams speaking.)
-            clip = _clip(url) if came_from_ours else None
+            # (Only the add-on sending the player to its own clip: a redirect elsewhere to such an address
+            # isn't the add-on speaking.)
+            clip = _clip(url) if came_from_addon and _host(url) == home else None
             if clip is not None:
                 raise _from_clip(clip, follow)
             hops += 1
         except Unavailable:
             raise
         except Exception as e:
-            # Nightcap's own AIOStreams after a cold start: its port is closed until it's up.
-            if _own(url) and isinstance(getattr(e, "reason", e), ConnectionRefusedError):
-                if time.monotonic() - started < STARTING_WAIT_S:
-                    time.sleep(1)
-                    continue
-                log.info("A playback link's AIOStreams is still starting")
-                raise Starting()
-            # A file the household's service is still fetching before AIOStreams can play it: being
+            # A file the household's service is still fetching before the add-on can hand it over: being
             # prepared, not dead.
-            if _own(url) and follow and follow.kind == "usenet" and "timed out" in str(getattr(e, "reason", e)).lower():
+            if _host(url) == home and follow and follow.kind == "usenet" and "timed out" in str(getattr(e, "reason", e)).lower():
                 log.info("A playback link is still being prepared")
                 raise Preparing()
             log.info("A playback link didn't answer: %s", type(e).__name__)
@@ -388,10 +405,7 @@ def _follow(url, follow=None):
 
 
 def _clip(url):
-    """The name of an AIOStreams error video [url] is ("download_failed"), or None: only Nightcap's own
-    AIOStreams' (its clips are known; another's are only small files)."""
-    if not _own(url):
-        return None
+    """The name of an AIOStreams error video [url] is ("download_failed"), or None."""
     path = urlsplit(url).path
     if not path.startswith("/static/") or not path.endswith(".mp4"):
         return None
@@ -430,11 +444,12 @@ def _from_clip(clip, follow):
     return Unavailable()  # "500", or a clip this version doesn't know
 
 
-def _own(url):
-    p = urlsplit(url)
-    own = own_aiostreams.address()
-    return own is not None and p.hostname is not None and \
-        (p.hostname.lower(), p.port or (443 if p.scheme == "https" else 80)) == own
+def _host(url):
+    """The host [url] is on (by name: http and https of one host are one)."""
+    return (urlsplit(url).hostname or "").lower()
+
+
+host_of = _host
 
 
 def _a_file(r):
@@ -466,11 +481,13 @@ def renew(token, account_id, device_id, runtime_s=0):
     return {"token": new, "linksExpireAt": int((time.time() + lasts) * 1000)}
 
 
-def reader(token, n, account, seconds):
+def reader(token, n, account, seconds, fresh=False):
     """read(offset, size) for the file behind playback link [n] of [token] (one of [account]'s): that
     part of it, or less where the file ends, all within [seconds]. For reading a file's own track
-    list (filetracks.py). Raises Expired, or Unavailable."""
-    return _reader(resolve(token, n, account=account, guess=True), seconds)
+    list (filetracks.py). [fresh]: the link followed again, not where it led before (a file about to be
+    switched to: still the file now, not an error clip; where it leads is kept for the open after).
+    Raises Expired, or Unavailable."""
+    return _reader(resolve(token, n, account=account, guess=True, fresh=fresh), seconds)
 
 
 def file_reader(url, direct, seconds, follow=None):

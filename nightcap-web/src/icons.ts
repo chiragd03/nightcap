@@ -32,6 +32,20 @@ export const ICONS = {
   search: { viewBox: 24, d: 'M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zM9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z' },
   search_small: { viewBox: 24, d: 'M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zM9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z' },
   sound_off: { viewBox: 24, d: 'M16.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v2.21l2.45,2.45c0.03,-0.2 0.05,-0.41 0.05,-0.63zM19,12c0,0.94 -0.2,1.82 -0.54,2.64l1.51,1.51C20.63,14.91 21,13.5 21,12c0,-4.28 -2.99,-7.86 -7,-8.77v2.06c2.89,0.86 5,3.54 5,6.71zM4.27,3L3,4.27 7.73,9H3v6h4l5,5v-6.73l4.25,4.25c-0.67,0.52 -1.42,0.93 -2.25,1.18v2.06c1.38,-0.31 2.63,-0.95 3.69,-1.81L19.73,21 21,19.73l-9,-9L4.27,3zM12,4L9.91,6.09 12,8.18V4z' },
+  // (Watch party: two people, as the Android TV draws its Party menu item.)
+  nav_party: { viewBox: 256, stroke: 12, d: 'M96,52a40,40 0,1 0,0.1 0ZM28,204a68,68 0,0 1,136 0M172,68a32,32 0,1 1,-0.1 0M164,140a60,60 0,0 1,68 56' },
+  // (The party room's seat marks, as the Android TV draws them: ic_party_*.)
+  party_crown: { viewBox: 24, d: 'M3,18h18l-2,-10 -5,4 -2,-6 -2,6 -5,-4z' },
+  party_check: { viewBox: 24, stroke: 3, d: 'M5,12l5,5L20,7' },
+  party_cross: { viewBox: 24, stroke: 3, d: 'M6,6l12,12M18,6L6,18' },
+  party_alert: { viewBox: 24, stroke: 3, d: 'M12,5v9M12,19v0.5' },
+  party_wave: { viewBox: 24, stroke: 3, d: 'M4,14c3,-4 5,-4 8,0s5,4 8,0' },
+  party_wait: { viewBox: 24, stroke: 2.4, d: 'M7,3h10M7,21h10M8,3c0,5 8,6 8,9s-8,4 -8,9M16,3c0,5 -8,6 -8,9s8,4 8,9' },
+  party_pause: { viewBox: 24, d: 'M6,4h4v16H6zM14,4h4v16h-4z' },
+  party_play: { viewBox: 24, d: 'M7,4l13,8 -13,8z' },
+  party_behind: { viewBox: 24, stroke: 2.4, d: 'M12,3a9,9 0,1 0,0.01 0M12,7v5l3,2' },
+  party_length: { viewBox: 24, stroke: 2.6, d: 'M3,12h18M7,8l-4,4 4,4M17,8l4,4 -4,4' },
+  party_plus: { viewBox: 24, stroke: 2, d: 'M12,5v14M5,12h14' },
   // (Shows and Movies, as the Android TV draws them: lines, not filled shapes; see Icon's [stroke].)
   nav_shows: { viewBox: 256, stroke: 12, d: 'M44,52H212A12,12 0,0 1,224 64V172A12,12 0,0 1,212 184H44A12,12 0,0 1,32 172V64A12,12 0,0 1,44 52ZM112,92L156,118L112,144ZM88,214H168' },
   nav_movies: { viewBox: 256, stroke: 12, d: 'M52,36H204A12,12 0,0 1,216 48V208A12,12 0,0 1,204 220H52A12,12 0,0 1,40 208V48A12,12 0,0 1,52 36ZM84,36V220M172,36V220M40,84H84M40,128H84M40,172H84M172,84H216M172,128H216M172,172H216' },

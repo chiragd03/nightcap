@@ -116,6 +116,16 @@ class NavRail(context: Context, attrs: AttributeSet?) : FrameLayout(context, att
         }
     }
 
+    /** An entry's words changed ("Party · 4" while in a party). */
+    fun relabel(id: String, label: String) {
+        items[id]?.findViewById<TextView>(R.id.navLabel)?.let { if (it.text != label) it.text = label }
+    }
+
+    /** An entry shown or not (Join party: only while a party relay is known, or in a party). */
+    fun show(id: String, on: Boolean) {
+        items[id]?.let { v -> val want = if (on) View.VISIBLE else View.GONE; if (v.visibility != want) v.visibility = want }
+    }
+
     /** Which entry is this screen's now (Home's Shows and Movies pages share its screen). */
     fun select(id: String) {
         selected = id

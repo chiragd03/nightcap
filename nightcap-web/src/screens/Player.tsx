@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { SoundCheck } from '../soundCheck'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import * as api from '../api'
+import { Drag } from '../player/drag'
 import { fit, hlsJsOk, isHls, smartSupported } from '../compat'
 import type { AudioInfo, Probe } from '../smartplay'
 import BackButton from '../components/BackButton'
@@ -11,12 +13,17 @@ import {
   BACK_NOTE_MS, NOT_IN_BROWSER, OTHER_EPISODES, COULDNT_PLAY_NOW, QUALITY_NAMES, TRY_ANOTHER, Session, languageName, trackLanguages,
   type Carry, type View,
 } from '../player/session'
-import type { Card, Header, Play, Subtitle } from '../types'
+import type { Card, Header, Play, Stream, Subtitle } from '../types'
 import { YouTubeVideo } from '../youtube'
 import { webHost } from '../player/webHost'
 import { Progress, SAVE_EVERY_MS, SwitchMark, nearEnd, sameSubtitle as same, subtitleText, watchdog } from '../player/playback'
 import { wide } from '../images'
-import { playerShown } from '../appUpdate'
+import { isChunkError, playerShown } from '../appUpdate'
+import Problem from '../components/Problem'
+import Waiting from '../components/Waiting'
+import type { PlayerParty, PlayerPort } from '../party/inPlayer'
+import { sawReadable } from '../smartReadable'
+import { KEEPS_UP } from '../smartSpeed'
 import './Player.css'
 
 // The Nightcap player for the browser, as the Android TV's: a calm loading screen (the
@@ -50,6 +57,12 @@ function useTouch() {
 /** Whether this browser lets the page itself go full screen (an iPhone doesn't). */
 const CAN_FULLSCREEN = typeof document !== 'undefined' && !!document.fullscreenEnabled
 const DOUBLE_TAP_MS = 280
+/** Whether this browser can put the video in a small window of its own (picture-in-picture). */
+const CAN_PIP = typeof document !== 'undefined' && !!(document as { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled
+/** In a party, no first picture this long after the file's start was asked for: played muted to get one (iOS). */
+const IOS_FIRST_PICTURE_MS = 3_000
+const noSubscribe = () => () => {}
+const noWhere = () => null
 
 // The smart way's code (Mediabunny) is fetched only once a player needs it, not with the app.
 let smartLib: Promise<typeof import('../smartplay')> | undefined
@@ -58,18 +71,37 @@ const loadSmart = () => (smartLib ??= import('../smartplay'))
 type Panel = 'audio' | 'subtitles' | 'quality' | 'picture' | 'episodes' | null
 type Fit = 'contain' | 'cover' | 'fill'
 
-/** A new player for each title (its own session): the page's state starts afresh. */
+/** The watch party's part of the player, fetched only when it opens for a party. */
+type PartyMod = typeof import('../party/inPlayer')
+const loadPartyMod = () => import('../party/inPlayer')
+
+/** A new player for each title (its own session): the page's state starts afresh. Opened for a watch
+ * party (from its room): the party's part first, then the film in it, if this tab is still in that party. */
 export default function Player() {
   const { type = 'movie', vid = '' } = useParams()
   useEffect(playerShown, [])
-  return <PlayerView key={`${type}/${vid}`} type={type} vid={vid} />
+  const forParty = !!(useLocation().state as { party?: boolean } | null)?.party
+  const [mod, setMod] = useState<PartyMod | null | undefined>(forParty ? undefined : null)
+  const [failed, setFailed] = useState<unknown>()
+  useEffect(() => {
+    if (!forParty) return
+    let off = false
+    loadPartyMod().then(async m => { await m.prepare(); if (!off) setMod(m.playsIn(vid) ? m : null) }, e => { if (!off) setFailed(e) })
+    return () => { off = true }
+  }, [forParty, vid])
+  if (failed) {
+    return <Problem words={isChunkError(failed) ? 'Nightcap was updated. Reload to keep watching together.' : 'Something went wrong. Try again in a moment.'}
+      retry={() => location.reload()} back />
+  }
+  if (mod === undefined) return <Waiting after={300} />
+  return <PlayerView key={`${type}/${vid}${mod ? ' party' : ''}`} type={type} vid={vid} party={mod} />
 }
 
-function PlayerView({ type, vid }: { type: string; vid: string }) {
+function PlayerView({ type, vid, party }: { type: string; vid: string; party: PartyMod | null }) {
   const [search] = useSearchParams()
   const navigate = useNavigate()
   // The loading picture: the episode's still, else the show's backdrop; nothing when neither loads.
-  const sent = useLocation().state as { art?: string; fallback?: string; carry?: Carry } | null
+  const sent = useLocation().state as { art?: string; fallback?: string; carry?: Carry; fromRoom?: boolean } | null
   // (Opened from a link or a reload, nothing was sent: the title's own name and backdrop, while it loads.)
   const [header, setHeader] = useState<Header | null>(null)
   useEffect(() => {
@@ -85,7 +117,30 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
 
   // ---------- The session ----------
 
-  const fresh = () => new Session(type, vid, search.get('binge'), sent?.carry ?? {}, null, webHost)
+  // In a watch party: the party's film player, and the session's host made the party's (party/inPlayer.ts).
+  const pp = useRef<PlayerParty | null>(null)
+  const port = useRef<PlayerPort>(null as unknown as PlayerPort)
+  if (party && !pp.current) pp.current = party.forPlayer(vid, webHost, {
+    timeMs: () => port.current.timeMs(), lengthMs: () => port.current.lengthMs(), isPlaying: () => port.current.isPlaying(),
+    buffering: () => port.current.buffering(), play: () => port.current.play(), pause: () => port.current.pause(),
+    seekTo: ms => port.current.seekTo(ms), setRate: r => port.current.setRate(r), setMuted: m => port.current.setMuted(m),
+    note: t => port.current.note(t), title: () => port.current.title(), otherTitle: () => port.current.otherTitle(),
+  })
+  const fp = pp.current?.film ?? null
+  // (Whether the party is on now (it may end, or another tab take it), and where it's held: drawn again
+  // when either changes.)
+  const partyNow = useSyncExternalStore(party ? party.subscribe : noSubscribe,
+    party ? () => `${party.peek().where}|${!!fp?.inParty}` : noWhere)
+  const inParty = !!fp?.inParty
+  const elsewhere = !!fp && partyNow?.startsWith('elsewhere') === true
+  /** In a party now (read when called: a callback may run after it ended). */
+  const partyOn = () => !!fp?.inParty
+  // (Everyone hears the party's language, whatever this profile usually picks; never kept as its pick.)
+  const carried = (): Carry => {
+    const language = pp.current?.language()
+    return language ? { ...sent?.carry, pick: language } : sent?.carry ?? {}
+  }
+  const fresh = () => new Session(type, vid, pp.current ? null : search.get('binge'), carried(), null, pp.current?.host ?? webHost)
   const session = useRef<Session>(null as unknown as Session)
   if (!session.current) session.current = fresh()
   const s = session.current
@@ -115,6 +170,13 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
   const [length, setLength] = useState(0)
   const [muted, setMuted] = useState(false)
   const [picture, setPicture] = useState<Fit>('contain')
+  // In a party: its own mute while a file opens; the sound off because the browser wouldn't start it with
+  // sound ("Sound is off · Turn on", owner decision D8); the browser wouldn't start it at all (a click does).
+  const [partyMuted, setPartyMuted] = useState(false)
+  const [soundOff, setSoundOff] = useState(false)
+  const [partyBlocked, setPartyBlocked] = useState(false)
+  const waitingNow = useRef(false)
+  waitingNow.current = waiting
 
   // How the file is played: as it is, or the smart way (its audio track chosen). Worked out before its
   // <video> is put on the page. The file's tracks, once read, stay for switching audio inside it.
@@ -143,6 +205,8 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
       const languages = trackLanguages(f.audio, st.fileAudio)
       const switchable = f.audio.map(a => f.videoPlayable && a.convertible)
       probed.current = { attempt: open.attempt, found: f, languages, switchable }
+      // (This page may read files of its kind: a party counts their other tracks from now on.)
+      sawReadable(st, true)
       // (The track that was playing in this very file, or a picked one carried in the same release; else the
       // wanted language, the title's own, or the first: one the smart way can play.)
       const kept = s.trackToOpen()
@@ -163,7 +227,7 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     }, e => {
       clearTimeout(timer)
       // (The host sends no CORS headers: a TypeError, while online; an HTTP status was readable, so not that.)
-      if (e instanceof TypeError && navigator.onLine && !/Error fetching/.test(e.message)) s.unreadable(open.attempt)
+      if (e instanceof TypeError && navigator.onLine && !/Error fetching/.test(e.message)) { s.unreadable(open.attempt); sawReadable(st, false) }
       plain()
     })
     return () => { gone = true; clearTimeout(timer); if (reading && !reading.disposed && !probed.current) reading.dispose() }
@@ -183,24 +247,53 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
   const stayPaused = useRef(false)
   // (Another file: no switch of the last one's under way.)
   useEffect(() => { switchMark.clear(); stayPaused.current = false }, [open?.attempt])
+  /** The smart way's player, while one plays (a party's jumps ask it where they'll land). */
+  const smartPlayer = useRef<import('../smartplay').SmartPlayer | null>(null)
   useEffect(() => {
     const v = video.current
     if (!smart || !v || !open) return
     let player: { destroy(): void } | undefined, gone = false
-    const from = smartFrom.current > 0 ? smartFrom.current : open.at / 1000
+    // (In a party: from the party's spot as it is now, moved on to the next keyframe, so the first picture
+    // is exactly there and waits in place for the party.)
+    const party = !smartFrom.current && partyOn() ? fp!.openAt() : null
+    const from = smartFrom.current > 0 ? smartFrom.current : (party ?? open.at) / 1000
     smartFrom.current = 0
     const at = from < smart.found.duration - 10 ? from : 0
-    loadSmart().then(lib => {
+    loadSmart().then(async lib => {
       if (gone) return
-      player = new lib.SmartPlayer(v, smart.found, smart.audio, at, () => {
+      const start = party !== null && at > 0 ? await lib.keyAtOrAfter(smart.found, at) : at
+      if (gone) return
+      player = smartPlayer.current = new lib.SmartPlayer(v, smart.found, smart.audio, start, () => {
         if (s.isStarted()) return s.error(open.attempt, 'stopped playing (smart)')
         // (Played as it is instead: its first track is what's heard.)
         const p = probed.current
         if (p) s.setTracks(open.attempt, { languages: p.languages, playing: 0, switchable: p.switchable })
         setMode(m => (m?.smart === smart ? { attempt: open.attempt } : m))
       })
+      // (With the watch party's debug log on: the smart way's player, to look at from the console.)
+      try { if (localStorage.getItem('nightcap.party.debug') === '1') (window as unknown as Record<string, unknown>).nightcapSmart = player } catch { /* storage blocked */ }
+    }, e => {
+      // (In a party, a deploy took the code away: Reload, never a file that failed.)
+      if (gone) return
+      if (partyOn() && isChunkError(e)) setChunkGone(true)
+      else setMode(m => (m?.smart === smart ? { attempt: open.attempt } : m))
     })
-    return () => { gone = true; player?.destroy() }
+    return () => { gone = true; player?.destroy(); smartPlayer.current = null }
+  }, [smart])
+  // (In a party: a file the smart way converts slower than it plays can never keep up with the others; it
+  // would fall behind, be lined up and fall behind again for ever. Given up on, as a file that doesn't
+  // play in this browser: the next one in the party's version, or the usual order.)
+  useEffect(() => {
+    if (!smart || !open || !fp) return
+    const at = open.attempt
+    const t = setInterval(() => {
+      const sp = smartPlayer.current
+      const speed = sp?.speed()
+      if (!partyOn() || speed == null || speed >= KEEPS_UP) return
+      clearInterval(t)
+      s.error(at, `converts slower than it plays (smart, ${speed.toFixed(2)}x)`, { retry: false, network: false })
+    }, 5_000)
+    return () => clearInterval(t)
   }, [smart])
 
   /** Audio: a track of this file, switched to the smart way from where it is. */
@@ -218,6 +311,7 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     return true
   }
 
+  const [chunkGone, setChunkGone] = useState(false)
   // An HLS stream: hls.js feeds the <video> wherever it can run (compat.ts). A fatal error is the file failing.
   const hlsJs = ready && !!stream && isHls(stream) && hlsJsOk && !smart && !open?.youtube
   useEffect(() => {
@@ -226,27 +320,37 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     let hls: { destroy(): void } | undefined, gone = false
     import('hls.js').then(({ default: Hls }) => {
       if (gone) return
-      const h = new Hls({ maxBufferLength: 30 })
+      // (In a party: loaded from the party's spot, not from the start and then moved.)
+      const from = pp.current ? (pp.current.film.openAt() ?? open.at) / 1000 : -1
+      const h = new Hls({ maxBufferLength: 30, ...(from > 0 ? { startPosition: from } : {}) })
       h.on(Hls.Events.ERROR, (_e, data) => { if (data.fatal && !gone) s.error(open.attempt, "couldn't be opened (hls)") })
       h.loadSource(open.url)
       h.attachMedia(v)
       hls = h
-    }, () => { if (!gone) s.error(open.attempt, "couldn't be opened (hls)") })
+    }, e => {
+      if (gone) return
+      // (In a party, a deploy took the code away: Reload, never a file that failed.)
+      if (pp.current && isChunkError(e)) setChunkGone(true)
+      else s.error(open.attempt, "couldn't be opened (hls)")
+    })
     return () => { gone = true; hls?.destroy() }
   }, [hlsJs, open?.attempt])
 
   // A YouTube video: YouTube's own player, looking to the rest of the player like its <video> (youtube.ts).
   const ytBox = useRef<HTMLDivElement>(null)
-  const handlers = useRef({ meta: () => {}, playing: () => {}, time: () => {}, ended: () => {}, pause: () => {}, waiting: () => {}, error: () => {} })
+  const handlers = useRef({ meta: () => {}, playing: () => {}, time: () => {}, ended: () => {}, pause: () => {}, waiting: () => {}, error: () => {},
+    data: () => {}, play: () => {}, progress: () => {} })
   const yt = ready ? open?.youtube : undefined
   useEffect(() => {
     const el = ytBox.current
     if (!yt || !el || !open) return
-    const v = new YouTubeVideo(el, yt, open.at / 1000)
+    // (In a party: held on its first picture at the party's spot as it is when it gets there.)
+    const v = new YouTubeVideo(el, yt, open.at / 1000, partyOn() ? { hold: () => (fp!.openAt() ?? open.at) / 1000 } : {})
     ;(video as { current: unknown }).current = v
     const on = (t: string, fn: keyof typeof handlers.current) => v.addEventListener(t, () => handlers.current[fn]())
     on('loadedmetadata', 'meta'); on('playing', 'playing'); on('timeupdate', 'time'); on('ended', 'ended')
     on('pause', 'pause'); on('waiting', 'waiting'); on('error', 'error')
+    on('loadeddata', 'data'); on('play', 'play'); on('progress', 'progress')
     return () => { v.destroy(); if ((video as { current: unknown }).current === v) (video as { current: unknown }).current = null; el.innerHTML = '' }
   }, [yt, open?.attempt])
 
@@ -260,6 +364,14 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     const want = s.subsWant()
     setSubtitle(want === 'off' ? null : s.subtitleList().find(x => x.lang === want) ?? null)
   }, [play?.id, view.everStarted])
+  // (Subtitles that came late, add-ons still answering: picked as they would have been, when none is showing.)
+  const subsCount = play?.subtitles.length ?? 0
+  useEffect(() => {
+    if (!play || subtitle || !view.everStarted) return
+    const want = s.subsWant()
+    const there = want === 'off' ? undefined : s.subtitleList().find(x => x.lang === want)
+    if (there) setSubtitle(there)
+  }, [subsCount])
   useEffect(() => {
     setSubtitleSrc(undefined)
     if (!subtitle) return
@@ -283,6 +395,7 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
   const lengthNow = useRef(0)
   /** The length of the file that last played well (s): what a save measures against while another opens. */
   const goodLength = useRef(0)
+  const partyFurthest = useRef(0)
   const save = useCallback((leaving = false, finished = false) => {
     if (!play) return
     const v = video.current
@@ -290,7 +403,15 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     // (Measured against the file that last played well while another opens: an error clip's length
     // never makes where it got to look like the end.)
     const started = s.isStarted() && !!v
-    const part = progress.next(s, started ? v.currentTime * 1000 : s.resumeFrom(), (started ? v.duration || length : goodLength.current) * 1000, finished)
+    const position = started ? v.currentTime * 1000 : s.resumeFrom()
+    // (A party never moves this profile's saved place back: joining one at 0:20 keeps 1:40, and a host's
+    // jump back keeps the furthest place reached.)
+    const p = pp.current
+    if (p && p.film.inParty && !finished) {
+      if (position < Math.max(p.resumeAt(), partyFurthest.current)) return
+      partyFurthest.current = Math.max(partyFurthest.current, position)
+    }
+    const part = progress.next(s, position, (started ? v.duration || length : goodLength.current) * 1000, finished)
     if (!part) return
     api.saveProgress({ type: play.type, id: play.id, origin: 'direct', ...part }, leaving).then(ok => progress.answered(s, part, ok))
   }, [play, length, s])
@@ -318,10 +439,20 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
         setLength(v.duration)
         lengthNow.current = v.duration
         if (s.isStarted()) goodLength.current = v.duration
+        // (Its length known: a copy that runs much longer or shorter than the host's is another version.)
+        // (The smart way's video may end early (where its conversion got to): the file's own length.)
+        // (Its tracks as it plays: every one the smart way, the first as it is, so its seat never says it's
+        // in step in a language it doesn't play.)
+        if (partyOn()) fp!.copy = pp.current!.copyOf(s.stream(), (smart ? smart.found.duration : v.duration) * 1000, !!smart)
       }
     }
     // (Found not to be the video, or another file opening meanwhile: this one isn't started.)
     if (s.attemptNow() !== attempt) return
+    // In a party: moved to the party's spot as it is now, and held on its first picture, never played.
+    if (partyOn()) return partyMeta()
+    // (Another tab holds the party: this one only says so; its film doesn't play, and waits as a start
+    // waiting for a click does, never a file that failed.)
+    if (elsewhere) { setPaused(true); s.blocked(attempt); return }
     // (The smart way starts where playback is up to by itself.)
     const at = open ? open.at / 1000 : 0
     if (!smart && at > 0 && (!v.duration || at < v.duration - 10)) v.currentTime = at
@@ -331,20 +462,219 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
       setPaused(true)
     })
   }
+  const soundCheck = useRef(new SoundCheck())
   const onPlaying = () => {
     setBlocked(false)
     setWaiting(false)
     setPaused(false)
-    if (s.isStarted()) return
-    s.startedPlaying(attempt, (video.current?.currentTime ?? 0) * 1000)
-    if (s.isStarted()) goodLength.current = lengthNow.current || video.current?.duration || 0
-    // Chromium plays an MKV's picture even when it can't decode its sound: check there's sound.
+    if (fp && (partyOn() || first.current)) { if (partyPlaying()) return }
+    else if (!s.isStarted()) {
+      s.startedPlaying(attempt, (video.current?.currentTime ?? 0) * 1000)
+      if (s.isStarted()) { goodLength.current = lengthNow.current || video.current?.duration || 0; soundCheck.current.started() }
+    }
+    // Chromium plays an MKV's picture even when it can't decode its sound: check there's sound, at the
+    // file's first real playing (in a party that's after its held first picture; not after a reconnect).
+    if (!s.isStarted() || !soundCheck.current.due()) return
     const v = video.current as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }
     const at = attempt
     setTimeout(() => {
       if (v && v.webkitAudioDecodedByteCount === 0 && !v.paused) s.error(at, 'no sound in this browser', { retry: false, network: false })
     }, SOUND_CHECK_MS)
   }
+
+  // ---------- The film in a watch party ----------
+
+  /** The file being opened and its first picture, still to come: from where (s), and by which event. */
+  const first = useRef<{ attempt: number; at: number; fallback: boolean; pausing?: boolean } | null>(null)
+  const fallbackTimer = useRef(0)
+  /** iOS doesn't load a picture without playing: if none comes in a few seconds, the file is played
+   * muted, paused at once, and moved to the party's spot (owner plan N-S4). */
+  const armFallback = () => {
+    clearTimeout(fallbackTimer.current)
+    const at = attempt
+    fallbackTimer.current = window.setTimeout(() => {
+      const f = first.current, v = video.current
+      if (!f || f.attempt !== at || !v || s.attemptNow() !== at) return
+      if (!partyOn()) return
+      f.fallback = true
+      setPartyMuted(true)
+      v.muted = true
+      v.play()?.catch(() => {})
+    }, IOS_FIRST_PICTURE_MS)
+  }
+  // (A party file's <video> is on the page: its first picture is waited for from now.)
+  useEffect(() => {
+    if (!partyOn() || !ready || !open || open.youtube) return
+    first.current = { attempt: open.attempt, at: -1, fallback: false }
+    return () => clearTimeout(fallbackTimer.current)
+  }, [ready, open?.attempt])
+  const partyMeta = () => {
+    const v = video.current!
+    const at = (fp!.openAt() ?? open?.at ?? 0) / 1000
+    first.current = { attempt, at, fallback: first.current?.attempt === attempt && first.current.fallback }
+    // (YouTube's player says its details only once held at the spot: its first picture follows at once.
+    // The smart way puts the picture at its own start, a keyframe at the party's spot, by itself: its first
+    // picture is waited for there; the timeline moves it if the party has gone on meanwhile.)
+    if (open?.youtube) return
+    if (smart) {
+      if (v.readyState >= 2 && !v.seeking && v.currentTime > 0) partyFirstPicture()
+      return
+    }
+    // (Already in place for the party (hls.js or the smart way loaded from its spot, a moment ahead): left there,
+    // it waits in place; moved only when it's elsewhere, and the smart way to a keyframe.)
+    const near = v.currentTime > 0 && fp!.opensNear(v.currentTime * 1000)
+    if (at > 0 && !near && (!v.duration || at < v.duration - 1) && Math.abs(v.currentTime - at) > 0.05) port.current.seekTo(at * 1000)
+    else if (v.readyState >= 2) return partyFirstPicture()
+    // (No picture within a few seconds of the file's details (iOS loads none without playing): played muted.)
+    armFallback()
+  }
+  /** Its picture is up at the party's spot: the session's start (no "Resumed at"; its own place isn't
+   * the party's), shown paused, and the party's timeline takes over. */
+  const partyFirstPicture = () => {
+    const f = first.current, v = video.current
+    if (!f || f.attempt !== attempt || !v || !fp || v.seeking || f.at < 0) return
+    first.current = null
+    setWaiting(false)
+    clearTimeout(fallbackTimer.current)
+    s.startedPlaying(attempt, -1)
+    if (s.isStarted()) { goodLength.current = lengthNow.current || v.duration || 0; soundCheck.current.started() }
+    setPaused(true)
+    fp.firstPicture()
+  }
+  /** The video plays: the iOS fallback's muted play (paused at once, moved to the spot), or the party's. */
+  const partyPlaying = (): boolean => {
+    const f = first.current, v = video.current
+    if (f && f.attempt === attempt && v) {
+      // (Paused at once; the first picture follows that pause's own event (onPause), so the event can
+      // never arrive after the film is the party's and be taken for the viewer's.)
+      if (f.fallback && !f.pausing) { f.pausing = true; v.pause() }
+      return true
+    }
+    setPartyBlocked(false)
+    fp!.playing()
+    return false
+  }
+  /** A pause in a party: whose it was. Before the first picture it's this page's own (the iOS start's);
+   * after, the film player tells its own from the viewer's. */
+  const partyPause = (v: { currentTime: number; duration: number; ended?: boolean }) => {
+    setWaiting(false)
+    const f = first.current
+    if (f && f.attempt === attempt) {
+      if (f.pausing) {
+        f.pausing = false
+        const at = (fp!.openAt() ?? f.at * 1000) / 1000
+        if (at > 0 && Math.abs(v.currentTime - at) > 0.05) v.currentTime = at
+        else partyFirstPicture()
+      }
+      return
+    }
+    fp!.paused(!!v.ended || (!!v.duration && v.duration - v.currentTime < 0.5))
+    save()
+  }
+  /** The party's play: with sound after a press on the page, else muted with "Sound is off · Turn on"; one
+   * the browser refuses even muted waits for a click. */
+  const partyPlay = (): Promise<void> | undefined => {
+    const v = video.current
+    if (!v) return
+    const ua = (navigator as { userActivation?: { hasBeenActive: boolean } }).userActivation
+    if (ua && !ua.hasBeenActive && !v.muted) { v.muted = true; setSoundOff(true) }
+    const refused = (e: unknown) => { if (video.current === v) { setPartyBlocked(true); fp?.blocked() } throw e }
+    // (Answered once the browser has played it, with sound or muted; refused only when muted won't do either.)
+    return v.play()?.catch(e => {
+      if ((e as Error).name !== 'NotAllowedError' || video.current !== v) throw e
+      if (v.muted) return refused(e)
+      v.muted = true
+      setSoundOff(true)
+      return v.play()?.catch(refused)
+    })
+  }
+  const partyTitle = () => {
+    const t: Record<string, unknown> = { kind: 'vod', id: vid, type, name: play?.name ?? header?.name ?? '' }
+    if (play?.episode) t.episode = play.episode
+    if (art) t.art = art
+    return t
+  }
+  /** The time last shown (a jump the video made by itself is measured from it). */
+  const shownAt = useRef(0)
+  port.current = {
+    timeMs: () => (video.current?.currentTime ?? 0) * 1000,
+    lengthMs: () => { const d = video.current?.duration; return d && isFinite(d) ? d * 1000 : 0 },
+    isPlaying: () => !!video.current && !video.current.paused,
+    buffering: () => waitingNow.current,
+    play: partyPlay,
+    pause: () => { video.current?.pause() },
+    // (The smart way: where it lands as asked (converted already, or the next keyframe); the film then waits
+    // in place for the party rather than landing on an earlier picture.)
+    seekTo: ms => {
+      const v = video.current
+      if (!v) return
+      switchMark.clear()
+      const sp = smartPlayer.current
+      if (!sp) { v.currentTime = ms / 1000; return }
+      void sp.landingFor(ms / 1000).then(t => { if (video.current === v && smartPlayer.current === sp) v.currentTime = t })
+    },
+    setRate: r => { const v = video.current; if (v && !open?.youtube) v.playbackRate = r },
+    // (YouTube's player has no speeds between 1 and 1.25: the party lines it up by jumps only.)
+    canRate: () => !open?.youtube,
+    // (Set on the element too: the iOS start muted it there, and the party ending must give the sound back.)
+    setMuted: m => { setPartyMuted(m); const v = video.current; if (v) v.muted = m || muted || soundOff },
+    note: t => pp.current?.say(t),
+    title: partyTitle,
+    otherTitle: () => toRoom(),
+  }
+  // (Each file opened or swapped: hands off until its first picture; its copy for the room.)
+  useEffect(() => {
+    if (!partyOn()) return
+    fp!.opening()
+    if (open) fp!.copy = pp.current!.copyOf(s.stream(), 0)
+  }, [open?.attempt])
+  // (Every source failed: the others see it isn't playable here.)
+  useEffect(() => { if (partyOn() && view.ended) fp!.copy = 'none' }, [view.ended])
+  /** Back to the party's room: the entry before when the film was opened from it (no second room in the
+   * history: Back there goes where the room came from), else in the film's place. */
+  const leftForRoom = useRef(false)
+  const toRoom = () => {
+    // (Once: two calls before the page changes (a burst of party news) must not go back two pages.)
+    if (leftForRoom.current) return
+    leftForRoom.current = true
+    if (sent?.fromRoom && (window.history.state?.idx ?? 0) > 0) navigate(-1)
+    else navigate('/party', { replace: true })
+  }
+  // The party's film on the page: it follows the party; closed, it lets go (a host's start not begun yet
+  // is taken back, unless the host moved the party to another episode).
+  const movedOn = useRef(false)
+  useEffect(() => {
+    const p = pp.current
+    if (!p) return
+    p.mount()
+    const wake = () => { if (document.visibilityState === 'visible') p.film.wake(); else p.film.hid() }
+    document.addEventListener('visibilitychange', wake)
+    addEventListener('pageshow', wake)
+    return () => { document.removeEventListener('visibilitychange', wake); removeEventListener('pageshow', wake); p.unmount(!movedOn.current) }
+  }, [])
+  // (Play, pause and jumps from the system: the keyboard's media keys, picture-in-picture's buttons, a
+  // phone's lock screen. In a party they're the viewer's own presses, owner decision D18.)
+  // (Once the party is over, the player's own: the Android TV's WatchActivity sends them to the party only
+  // while in one.)
+  const media = useRef({ play: () => {}, pause: () => {}, seekBy: (_by: number) => {}, seekTo: (_t: number) => {} })
+  useEffect(() => {
+    const ms = (navigator as { mediaSession?: MediaSession }).mediaSession
+    if (!fp || !ms) return
+    const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => { try { ms.setActionHandler(a, h) } catch { /* not supported */ } }
+    set('play', () => media.current.play())
+    set('pause', () => media.current.pause())
+    set('seekbackward', d => media.current.seekBy(-(d.seekOffset ?? 10)))
+    set('seekforward', d => media.current.seekBy(d.seekOffset ?? 10))
+    set('seekto', d => { if (d.seekTime != null) media.current.seekTo(d.seekTime) })
+    return () => { for (const a of ['play', 'pause', 'seekbackward', 'seekforward', 'seekto'] as MediaSessionAction[]) set(a, null) }
+  }, [])
+  // (Another tab took the party: this film stops, and says so.)
+  useEffect(() => { if (elsewhere) video.current?.pause() }, [elsewhere])
+  // (The party ended while a file waited on its first picture, held: it plays as any file does.)
+  useEffect(() => {
+    if (!fp || inParty || elsewhere) return
+    if (first.current) { first.current = null; clearTimeout(fallbackTimer.current); video.current?.play()?.catch(() => {}) }
+  }, [inParty])
   // Mid-film, waiting with nothing arriving for a while: the connection dropped, though the browser
   // may never say so (the TV's watchdog). The same file is opened again from where it was.
   const dog = useRef<{ arriving(): void } | null>(null)
@@ -354,7 +684,8 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     // (Data still arriving, a slow connection, is waited for: only nothing at all for a while is a drop.)
     const d = watchdog({
       arrived: () => { const b = video.current?.buffered; let total = 0; if (b) for (let i = 0; i < b.length; i++) total += b.end(i) - b.start(i); return total },
-      switching: () => switchMark.active,
+      // (YouTube's ad playing, its time standing still: waited for, as it isn't the connection.)
+      switching: () => switchMark.active || !!(video.current as { inAd?: boolean } | null)?.inAd,
       fail: () => s.error(at, 'stopped arriving'),
     })
     dog.current = d
@@ -363,13 +694,18 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
   const [upNext, setUpNext] = useState<number | null>(null)
   const [upNextDismissed, setUpNextDismissed] = useState(false)
   const onTime = () => {
-    const v = video.current!
+    // (An old file's last word while the next one takes its place: nothing to show.)
+    const v = video.current
+    if (!v) return
     const now = v.currentTime
     progress.tick(now, v.paused)
     dog.current?.arriving()
     setTime(now)
     // (Switching tracks, the video restarts its source from 0 for a moment: where it was stays.)
     if (switchMark.time(s, now)) s.time(attempt, now * 1000)
+    shownAt.current = now * 1000
+    // (In a party nothing comes next by itself: the host picks what's next.)
+    if (partyOn()) return
     // Up next, near the end of an episode; back out of the end, it goes (and may come again).
     const left = v.duration ? v.duration - now : Infinity
     nearEnd(s, play?.next?.id, left)
@@ -380,6 +716,8 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
   const goNext = useCallback((finished?: boolean) => {
     if (!play?.next) return
     const v = video.current
+    // (The language heard kept as the show's, however early, and sent with this save: session.ts.)
+    s.leavingForNext()
     save(false, finished ?? (!!v?.duration && v.duration - v.currentTime <= UP_NEXT_AT_S))
     leaving.current = true
     const binge = s.stream()?.bingeGroup
@@ -397,22 +735,55 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
     const v = video.current
     // (Where it got to before the end, against the length it opened with: a dropped stream "ends" early.)
     if (!s.ended(attempt, s.resumeFrom(), (lengthNow.current || v?.duration || length) * 1000)) return
-    if (play?.next && !upNextDismissed) return goNext(true)
+    if (partyOn()) fp!.ended()
+    else if (play?.next && !upNextDismissed) return goNext(true)
     save(false, true)
     setPaused(true)
   }
-  const onError = () => s.error(attempt, "couldn't be opened")
+  // (YouTube's player: its own code, so the failure says why, and one it will always give isn't retried.)
+  const onError = () => {
+    const v = video.current
+    if (v instanceof YouTubeVideo) return s.youTubeError(attempt, v.errorCode)
+    s.error(attempt, "couldn't be opened")
+  }
 
   handlers.current = {
     meta: onMeta, playing: onPlaying, time: onTime, ended: onEnded, error: onError,
-    pause: () => { setPaused(true); save() }, waiting: () => setWaiting(true),
+    pause: () => {
+      setPaused(true)
+      const v = video.current
+      // (In a party: the same rules as a <video>'s pause.)
+      if (partyOn() && v) return partyPause(v)
+      save()
+    },
+    waiting: () => setWaiting(true),
+    // (In a party: its first picture, held at the party's spot; a play it didn't ask for; still opening
+    // (an ad before the film): no stall meanwhile.)
+    data: () => { if (partyOn()) partyFirstPicture() },
+    play: () => { if (partyOn()) fp!.played() },
+    progress: () => { if (s.attemptNow() === attempt && !s.isStarted()) s.begin(attempt) },
   }
-  useEffect(() => { if (yt && video.current) (video.current as { muted: boolean }).muted = muted }, [yt, muted])
+  useEffect(() => { if (yt && video.current) (video.current as { muted: boolean }).muted = muted || partyMuted || soundOff }, [yt, muted, partyMuted, soundOff])
 
   // ---------- Controls ----------
 
-  const toggle = () => { const v = video.current; if (v) v.paused ? v.play()?.catch(() => {}) : v.pause() }
-  const seek = (by: number) => { const v = video.current; if (v) { switchMark.clear(); v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + by)) } }
+  // (In a party every press is the viewer's intent: the party's film player decides what it does.)
+  const toggle = () => {
+    // (Another tab holds the party: this one shows only that, its film doesn't play.)
+    if (elsewhere) return
+    if (fp?.inParty) return fp.intent({ kind: 'toggle' })
+    const v = video.current; if (v) v.paused ? v.play()?.catch(() => {}) : v.pause()
+  }
+  const seek = (by: number) => {
+    if (elsewhere) return
+    if (fp?.inParty) return fp.intent({ kind: 'seekBy', ms: by * 1000 })
+    const v = video.current; if (v) { switchMark.clear(); v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + by)) }
+  }
+  const seekTo = (t: number) => {
+    if (elsewhere) return
+    if (fp?.inParty) return fp.intent({ kind: 'seekTo', ms: t * 1000 })
+    if (video.current) { switchMark.clear(); video.current.currentTime = t }
+  }
   const TOUCH = useTouch()
   const fullscreen = () => {
     // (An iPhone has no full screen for a page.)
@@ -423,7 +794,19 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
       .then(() => { if (TOUCH) (screen.orientation as { lock?: (o: string) => Promise<void> })?.lock?.('landscape').catch(() => {}) })
       .catch(() => {})
   }
-  const leave = () => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate('/'))
+  media.current = {
+    play: () => { if (elsewhere) return; if (partyOn()) fp!.intent({ kind: 'play' }); else video.current?.play()?.catch(() => {}) },
+    pause: () => { if (partyOn()) fp!.intent({ kind: 'pause' }); else video.current?.pause() },
+    seekBy: by => seek(by),
+    seekTo,
+  }
+  // (In a party: back to its room. Leaving the film doesn't leave the party.)
+  const pip = () => {
+    const v = video.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {})
+    else v?.requestPictureInPicture?.().catch(() => {})
+  }
+  const leave = () => (fp?.inParty ? toRoom() : (window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate('/'))
   const [panel, setPanel] = useState<Panel>(null)
   const loadingNow = useRef(true)
   loadingNow.current = view.loading
@@ -504,12 +887,32 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
 
   const [show, epName] = splitEpisode(play)
   const loading = view.loading
-  const shown = controls || paused || panel != null || loading
+  const [partyPanel, setPartyPanel] = useState(false)
+  const shown = controls || paused || panel != null || loading || partyPanel
   shownRef.current = shown
+  // What a switch to a better version (one that came late) looks at: whether the film plays, and whether a
+  // panel, Up next or a jump is under way.
+  const menuOpen = useRef(false)
+  menuOpen.current = panel != null || upNext != null || partyPanel
+  // (A jump being made: the timeline dragged, the video seeking, or the party's jump still landing.)
+  const [drag] = useState(() => new Drag(window))
+  useEffect(() => () => drag.end(), [drag])
+  useEffect(() => {
+    s.setPage({ moment: () => ({ playing: port.current.isPlaying(), busy: menuOpen.current || drag.on || !!video.current?.seeking || fp?.seeking != null,
+      timeMs: port.current.timeMs(), lengthMs: port.current.lengthMs() }) })
+  }, [s])
   const isSeries = play?.type === 'series'
+  // (A party's film: the browser's own menu on the video (its play, speed, loop) isn't offered; every
+  // press goes through the party.)
+  const noMenu = fp ? (e: React.MouseEvent) => e.preventDefault() : undefined
+  const unblock = () => {
+    const v = video.current
+    // (Played inside the click, as a browser needs; then lined up with the party.)
+    v?.play()?.then(() => { setPartyBlocked(false); fp?.unblocked() }, () => {})
+  }
 
   return (
-    <div ref={box} className={`player${shown ? '' : ' idle'}${TOUCH ? ' touch' : ''}`} onMouseMove={TOUCH ? undefined : wake} onClick={wake}>
+    <div ref={box} className={`player${shown ? '' : ' idle'}${TOUCH ? ' touch' : ''}`} onMouseMove={TOUCH ? undefined : wake} onClick={wake} onContextMenu={noMenu}>
       {yt && (
         <div key={`yt ${open?.attempt}`} ref={ytBox} className="player-video player-yt-box"
           onDoubleClick={TOUCH ? undefined : fullscreen} onClick={tap} />
@@ -521,22 +924,28 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
           className="player-video"
           style={{ objectFit: picture }}
           src={smart || hlsJs ? undefined : open.url}
-          muted={muted}
+          muted={muted || partyMuted || soundOff}
           playsInline
           preload="auto"
           onLoadedMetadata={onMeta}
+          onLoadedData={fp ? () => { if (partyOn()) partyFirstPicture() } : undefined}
+          onSeeked={fp ? () => { if (partyOn()) partyFirstPicture() } : undefined}
           onPlaying={onPlaying}
           onWaiting={() => setWaiting(true)}
           onPause={e => {
             // (The element being replaced, a smart fallback say: not a pause.)
             if (e.currentTarget !== video.current) return
             setPaused(true)
+            // (In a party: its film player knows whose pause it was; one before the picture is its own.)
+            if (partyOn()) return partyPause(e.currentTarget)
             // (Paused before the picture, by a key or the browser in a background tab: waiting for you, as a
             // blocked start, not a file that didn't start.)
             if (!s.isStarted() && s.attemptNow() === attempt) { setBlocked(true); s.blocked(attempt) }
             save()
           }}
-          onPlay={() => { setPaused(false); if (blocked) { setBlocked(false); s.unblocked(attempt) } }}
+          onPlay={() => { setPaused(false); if (blocked) { setBlocked(false); s.unblocked(attempt) } if (partyOn()) fp!.played() }}
+          onRateChange={fp ? e => fp.rateChanged(e.currentTarget.playbackRate) : undefined}
+          onSeeking={fp ? e => fp.sought(shownAt.current, e.currentTarget.currentTime * 1000) : undefined}
           onTimeUpdate={onTime}
           onEnded={onEnded}
           onError={onError}
@@ -580,7 +989,11 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
 
       <div className="player-top">
         {/* (Back while switching to a version you picked: back on the one you were watching.) */}
-        <div onClickCapture={e => { if (s.cancelSwitch()) { e.preventDefault(); e.stopPropagation() } }}><BackButton /></div>
+        {/* (In a party: back to its room.) */}
+        <div onClickCapture={e => {
+          if (s.cancelSwitch() || inParty) { e.preventDefault(); e.stopPropagation() }
+          if (inParty) leave()
+        }}><BackButton /></div>
       </div>
 
       {!loading && TOUCH && upNext == null && (
@@ -604,7 +1017,7 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
             <button className="player-play" aria-label={paused ? 'Play' : 'Pause'} onClick={toggle}>
               <Icon name={paused ? 'pl_play' : 'pl_pause'} size={22} />
             </button>
-            <Timeline time={time} length={length} onActive={wake} onSeek={t => { if (video.current) { switchMark.clear(); video.current.currentTime = t } }} />
+            <Timeline time={fp?.seeking != null ? fp.seeking / 1000 : time} length={length} onActive={wake} onSeek={seekTo} onPress={() => drag.start()} />
           </div>
           <div className="player-buttons">
             <Chip icon="pl_audio" label="Audio" onClick={() => setPanel('audio')} />
@@ -612,13 +1025,18 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
             <Chip icon="pl_quality" label="Quality" onClick={() => setPanel('quality')} />
             <Chip icon="pl_picture" label="Picture" onClick={() => setPanel('picture')} />
             <span className="player-spacer" />
-            {isSeries && <Chip icon="pl_episodes" label="Episodes" onClick={() => setPanel('episodes')} />}
-            {play?.next && <Chip icon="pl_next" label="Next episode" onClick={() => goNext()} />}
+            {/* (In a party only the host picks what's on; nothing comes next by itself.) */}
+            {isSeries && (!inParty || fp!.host) && <Chip icon="pl_episodes" label="Episodes" onClick={() => setPanel('episodes')} />}
+            {play?.next && !inParty && <Chip icon="pl_next" label="Next episode" onClick={() => goNext()} />}
             {/* (A phone's own buttons set its sound.) */}
             {!TOUCH && (
               <button className="player-round" aria-label={muted ? 'Sound on' : 'Mute'} onClick={() => setMuted(m => !m)}>
                 <Icon name={muted ? 'sound_off' : 'sound_on'} size={20} />
               </button>
+            )}
+            {/* (In a party the browser's menu is off, which is where picture-in-picture usually is: its own button, D18.) */}
+            {fp && CAN_PIP && !open?.youtube && (
+              <button className="player-round" aria-label="Picture in picture" onClick={pip}>⧉</button>
             )}
             {CAN_FULLSCREEN && <button className="player-round" aria-label="Full screen" onClick={fullscreen}>⛶</button>}
           </div>
@@ -628,7 +1046,36 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
       {waiting && !loading && <span className="spinner big player-buffering" />}
       {(view.held || note) && <div className="player-note-over glass">{view.held ?? note}</div>}
 
-      {upNext != null && play?.next && (
+      {pp.current && party && (
+        <>
+          <party.PartyFilm pp={pp.current} shown={shown && !loading} onPanel={setPartyPanel} />
+          {/* (The browser wouldn't start the film even muted: a click starts it, then it lines up.) */}
+          {partyBlocked && inParty && !loading && (
+            <div className="pf-blocked">
+              <button className="btn primary player-start" onClick={e => { e.stopPropagation(); unblock() }}><Icon name="play" size={20} /> Play</button>
+            </div>
+          )}
+          {soundOff && !loading && (
+            <button className="pf-sound" onClick={e => { e.stopPropagation(); setSoundOff(false); setMuted(false); if (video.current) video.current.muted = false }}>
+              <Icon name="sound_off" size={18} /> Sound is off  ·  <b>Turn on</b>
+            </button>
+          )}
+          {chunkGone && (
+            <div className="pf-elsewhere">
+              <p>Nightcap was updated. Reload to keep watching together.</p>
+              <button className="btn primary" onClick={() => location.reload()}>Reload</button>
+            </div>
+          )}
+          {elsewhere && (
+            <div className="pf-elsewhere">
+              <p>{party.ELSEWHERE}</p>
+              <button className="btn" onClick={() => navigate('/', { replace: true })}>Back</button>
+            </div>
+          )}
+        </>
+      )}
+
+      {upNext != null && play?.next && !inParty && (
         <div className="up-next glass">
           {play.next.thumbnail && <img src={play.next.thumbnail} alt="" onError={e => { e.currentTarget.style.display = 'none' }} />}
           <div>
@@ -653,9 +1100,9 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
             <button className="player-panel-close" onClick={() => setPanel(null)} aria-label="Close"><Icon name="act_close" size={18} /></button>
             <div className="player-panel-body">
               {panel === 'audio' ? (
-                <AudioPanel session={s} close={() => setPanel(null)} switchTrack={switchTrack} />
+                <AudioPanel session={s} close={() => setPanel(null)} switchTrack={switchTrack} party={inParty && fp!.copy !== 'language' ? pp.current!.language() : null} />
               ) : panel === 'quality' ? (
-                <QualityPanel session={s} close={() => setPanel(null)} />
+                <QualityPanel session={s} close={() => setPanel(null)} only={inParty ? pp.current!.inVersion : undefined} />
               ) : panel === 'subtitles' ? (
                 <SubtitlePanel subs={s.subtitleList()} chosen={subtitle} onPick={x => {
                   setSubtitle(x)
@@ -669,6 +1116,18 @@ function PlayerView({ type, vid }: { type: string; vid: string }) {
                 <EpisodesPanel play={play} onPick={card => {
                   setPanel(null)
                   if (card.id === play.id) return
+                  // (The host in a party: the party moves to it; everyone checks and starts it from the room.)
+                  if (inParty && fp!.host && party) {
+                    save()
+                    leaving.current = true
+                    movedOn.current = true
+                    const title: Record<string, unknown> = { kind: 'vod', id: card.id, type: 'series', name: play.name }
+                    const ep = [card.episode, card.name].filter(Boolean).join('  ·  ')
+                    if (ep) title.episode = ep
+                    if (art) title.art = art
+                    party.moveTo(title)
+                    return toRoom()
+                  }
                   save()
                   leaving.current = true
                   const binge = s.stream()?.bingeGroup
@@ -719,10 +1178,19 @@ function releaseLine(st: { resolution?: string; hdr?: string[]; source?: string 
 
 /** Audio: one list of languages, as Netflix's. This file's switch in it (the smart way); one only another
  * version has switches to that version. Which file it is never shows. */
-function AudioPanel({ session, close, switchTrack }: { session: Session; close: () => void; switchTrack: (track: number) => boolean }) {
+function AudioPanel({ session, close, switchTrack, party }: { session: Session; close: () => void; switchTrack: (track: number) => boolean; party?: string | null }) {
   const [, redraw] = useState(0)
   // (More sources may bring more languages: the list fills in when they come.)
   useEffect(() => { const t = setInterval(() => redraw(n => n + 1), 1000); return () => clearInterval(t) }, [])
+  // (A party: everyone hears the language picked in its room. Changing it means a new party.)
+  if (party) {
+    return (
+      <>
+        <h3>Audio</h3>
+        <div className="panel-item on"><span>{languageName(party)}</span><small>Same for everyone in the party</small></div>
+      </>
+    )
+  }
   const { here, elsewhere } = session.audioChoices()
   return (
     <>
@@ -746,8 +1214,10 @@ function AudioPanel({ session, close, switchTrack }: { session: Session; close: 
 }
 
 /** Quality: Auto, each quality there's a file of in the language playing, and "Try another version". */
-function QualityPanel({ session, close }: { session: Session; close: () => void }) {
-  const { auto, qualities, another } = session.qualityChoices()
+function QualityPanel({ session, close, only }: { session: Session; close: () => void; only?: (s: Stream) => boolean }) {
+  // (A party: only the files of its version (owner decision D17); never another version.)
+  const { auto, qualities, another: anyOther } = session.qualityChoices(only)
+  const another = anyOther && !only
   const want = session.qualityWant
   return (
     <>
@@ -756,7 +1226,7 @@ function QualityPanel({ session, close }: { session: Session; close: () => void 
         <span>Auto</span>{want == null && auto && <small>{auto}</small>}
       </button>
       {qualities.map(q => (
-        <button key={q} className={`panel-item${want === q ? ' on' : ''}`} onClick={() => { close(); session.pickQuality(q) }}>
+        <button key={q} className={`panel-item${want === q ? ' on' : ''}`} onClick={() => { close(); session.pickQuality(q, only) }}>
           <span>{QUALITY_NAMES[q] ?? q}</span>
         </button>
       ))}
@@ -855,7 +1325,8 @@ function Skip({ back }: { back?: boolean }) {
   )
 }
 
-function Timeline({ time, length, onSeek, onActive }: { time: number; length: number; onSeek: (t: number) => void; onActive: () => void }) {
+function Timeline({ time, length, onSeek, onActive, onPress }: { time: number; length: number; onSeek: (t: number) => void; onActive: () => void
+  onPress: () => void }) {
   const pct = length ? (time / length) * 100 : 0
   return (
     <div className="timeline">
@@ -863,7 +1334,7 @@ function Timeline({ time, length, onSeek, onActive }: { time: number; length: nu
         type="range" min={0} max={length || 0} step={1} value={time} aria-label="Position"
         style={{ '--pct': `${pct}%` } as React.CSSProperties}
         // (Dragged by a finger, nothing else keeps the controls up meanwhile.)
-        onPointerDown={onActive}
+        onPointerDown={() => { onActive(); onPress() }}
         onChange={e => { onActive(); onSeek(Number(e.target.value)) }}
       />
       <div className="timeline-times">

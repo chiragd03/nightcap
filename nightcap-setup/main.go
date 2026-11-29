@@ -34,6 +34,7 @@ const (
 	cloudScreenID
 	secretsKeyScreenID
 	pluginsScreenID
+	relayScreenID
 )
 
 // app is the whole program: the window's size, the screen showing, and what's been chosen.
@@ -68,6 +69,7 @@ type app struct {
 	cloud         cloudScreen
 	secrets       secretsKeyScreen
 	plugins       pluginsScreen
+	relay         relayScreen
 	plan          plan
 }
 
@@ -75,6 +77,9 @@ func newApp() app {
 	a := app{welcome: newWelcome(), audience: audienceChoices(0), conn: newConnField()}
 	if list, err := loadServers(); err == nil {
 		a.welcome.saved = len(list)
+	}
+	if list, err := loadRelays(); err == nil {
+		a.welcome.relays = len(list)
 	}
 	return a
 }
@@ -107,6 +112,9 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case release:
 		a.welcome, _ = a.welcome.Update(msg) // (whatever screen is showing)
 		return a, nil
+	case relayMsg:
+		cmd, _ := a.relay.update(msg)
+		return a, cmd
 	case pluginMsg:
 		cmd, _ := a.plugins.update(msg)
 		a.server.s = a.plugins.s
@@ -140,6 +148,15 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		}
+		if a.screen == relayScreenID && msg.String() != "ctrl+c" { // (its own keys, Esc and typing included)
+			cmd, leave := a.relay.update(msg)
+			if leave { // (back where it was opened from: Welcome)
+				a.screen, a.back = welcomeScreen, nil
+				list, _ := loadRelays()
+				a.welcome.relays = len(list)
+			}
+			return a, cmd
+		}
 		if a.screen == pluginsScreenID && msg.String() != "ctrl+c" { // (its own keys, Esc and typing included)
 			cmd, leave := a.plugins.update(msg)
 			a.server.s = a.plugins.s
@@ -163,7 +180,7 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "q":
 			// (Typed as a letter where there's something to type.)
-			if a.screen != connScreen && !(a.screen == keysScreenID && a.keys.stage == 0) && !(a.screen == settingsScreenID && a.settings.stage != settingsCountry) && a.screen != removeScreenID && a.screen != clusterScreenID && a.screen != secretsKeyScreenID && !(a.screen == cloudScreenID && a.cloud.stage == pickProject) &&
+			if a.screen != connScreen && a.screen != keysScreenID && !(a.screen == settingsScreenID && a.settings.stage != settingsCountry) && a.screen != removeScreenID && a.screen != clusterScreenID && a.screen != secretsKeyScreenID && !(a.screen == cloudScreenID && a.cloud.stage == pickProject) &&
 				!(a.screen == deployScreenID && a.deploy.err == nil) {
 				return a.quit()
 			}
@@ -172,7 +189,6 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil // (not while it's setting up, or removing)
 			}
 			if a.screen == cloudScreenID && a.cloud.back() ||
-				a.screen == keysScreenID && a.keys.back() ||
 				a.screen == settingsScreenID && a.settings.back() {
 				return a, nil // (a screen's own questions first)
 			}
@@ -197,6 +213,10 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch a.screen {
 	case welcomeScreen:
 		if k, ok := msg.(tea.KeyMsg); ok && k.String() == "enter" {
+			if a.welcome.cursor == 2 { // (watch parties: its relays)
+				a.relay = newRelayList()
+				return a.goTo(relayScreenID), nil
+			}
 			if a.welcome.cursor == 0 {
 				a.where = whereChoices(a.welcome.tools, a.where.cursor)
 				return a.goTo(whereScreen), recheck() // (Docker started since? gcloud installed? looked again)
@@ -323,28 +343,20 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case keysScreenID:
 		switch msg := msg.(type) {
 		case tmdbChecked:
-			a.keys.checkedMsg(msg)
+			if a.keys.checkedMsg(msg); a.keys.ready() {
+				return a.keysDone(), nil
+			}
 			return a, nil
 		case tea.KeyMsg:
-			if a.keys.stage == 1 { // (the stream finder)
-				switch msg.String() {
-				case "up", "k":
-					a.keys.aio.move(-1)
-				case "down", "j", "tab":
-					a.keys.aio.move(1)
-				case "enter":
-					a.plan.keys = a.keys.plan()
-					a.settings = newSettingsScreen(a.plan)
-					return a.goTo(settingsScreenID), nil
-				}
-				return a, nil
-			}
 			if msg.Type == tea.KeyEnter {
 				if a.keys.ready() {
-					a.keys.stage = 1
-					return a, nil
+					return a.keysDone(), nil
 				}
-				return a, a.keys.check()
+				cmd := a.keys.check()
+				if a.keys.ready() { // (Enter again on a key TMDB couldn't be asked about)
+					return a.keysDone(), nil
+				}
+				return a, cmd
 			}
 			_, cmd := a.keys.form.Update(msg)
 			if a.keys.form.fields[tmdbField].value() != a.keys.checked {
@@ -449,9 +461,12 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	case manageScreenID:
-		if k, ok := msg.(tea.KeyMsg); ok && len(a.servers) == 0 && k.Type == tea.KeyEnter {
-			a.where = whereChoices(a.welcome.tools, a.where.cursor) // (nothing yet: set one up)
-			return a.goTo(whereScreen), recheck()
+		if k, ok := msg.(tea.KeyMsg); ok && k.Type == tea.KeyEnter {
+			switch o, _ := a.manage.chosen(); {
+			case o.value == "+new":
+				a.where = whereChoices(a.welcome.tools, a.where.cursor) // (nothing yet: set one up)
+				return a.goTo(whereScreen), recheck()
+			}
 		}
 		if l, ok := msg.(serverLine); ok {
 			if a.manageLines == nil {
@@ -463,7 +478,7 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.manage.cursor = cursor
 			return a, nil
 		}
-		if k, ok := msg.(tea.KeyMsg); ok && len(a.servers) > 0 {
+		if k, ok := msg.(tea.KeyMsg); ok {
 			switch k.String() {
 			case "up", "k":
 				a.manage.move(-1)
@@ -768,6 +783,9 @@ func (a app) View() string {
 		f.keys, f.body = a.server.keys(), a.server.View(inner)
 	case removeScreenID:
 		f.keys, f.body = a.remove.keys(), a.remove.View(inner)
+	case relayScreenID:
+		a.relay.spin = a.welcome.spin.View()
+		f.keys, f.body = a.relay.keys(), a.relay.View(inner)
 	case pluginsScreenID:
 		a.plugins.spin = a.welcome.spin.View()
 		f.keys, f.body = a.plugins.keys(), a.plugins.View(inner)
@@ -859,7 +877,7 @@ func (a app) layout() (wide bool, width int) {
 	if a.screen == deployScreenID && a.deploy.d != nil && a.deploy.d.update != "" {
 		step = -1 // (an update isn't a setup)
 	}
-	wide = a.width >= wideFrom && (step >= 0 || a.screen == welcomeScreen || a.screen == manageScreenID || a.screen == serverScreenID)
+	wide = a.width >= wideFrom && (step >= 0 || a.screen == welcomeScreen || a.screen == manageScreenID || a.screen == serverScreenID || a.screen == relayScreenID)
 	if !wide {
 		return false, min(max(a.width, 40), maxWidth) - 4
 	}
@@ -888,9 +906,6 @@ func chosenSoFar(p plan) []string {
 	out[1] = shortDB(p.db)
 	if p.keys.tmdb != "" {
 		out[2] = "TMDB key works"
-		if p.keys.ownAIO {
-			out[2] += " · own AIOStreams"
-		}
 	}
 	out[3] = p.settings.name
 	return out
@@ -919,13 +934,6 @@ func (a app) toKeys() app {
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
 		fmt.Println("Nightcap Server Setup", version)
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "template" {
-		if err := templateCommand(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "Not changed:", err)
-			os.Exit(1)
-		}
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "update" {
@@ -967,3 +975,10 @@ func shortDB(db connPlan) string {
 
 // deployerReady is the setup, worked out (its name and folder) for Review.
 type deployerReady struct{ d *deployer }
+
+// keysDone: TMDB's key works, on to the settings.
+func (a app) keysDone() app {
+	a.plan.keys = a.keys.plan()
+	a.settings = newSettingsScreen(a.plan)
+	return a.goTo(settingsScreenID)
+}

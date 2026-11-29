@@ -3,24 +3,36 @@
 //
 // The server needs to know whose request it is. This browser joins a household once, like a TV
 // (POST /join), and sends the key it gets in X-Device-Key on every request; then X-Profile names
-// who's watching. A key the server no longer knows (401, X-Join-Again) means joining again.
+// who's watching. A key the server no longer knows (401, X-Join-Again) means joining again. It may join
+// several households, one sign-in each (signIns.ts); each tab uses one, and switches between them.
 
 import { limits } from './limits'
+import { pathPart } from './pathPart'
 import type { Card, Feed, Item, Page, Play, Profile } from './types'
 import { linkPath } from './player/link'
-import { ApiError, offline, Said, type Body } from './errors'
+import { ApiError, errorWords, offline, Said, type Body } from './errors'
 import { forgetKept } from './kept'
+import { relaysBody } from './partyRelays'
+import { ACTIVE, EARLIER, fingerprint, householdPrefix, signIns as makeSignIns, type SignIn } from './signIns'
+import { noticeAfterReload } from './appNotice'
+import { scopePrefix } from './party/scope'
+import { setTicketSource } from './livetvHandler'
 
-function stored(key: string, fallback?: string) {
-  return {
-    get: () => localStorage.getItem(key) ?? fallback ?? null,
-    set: (id: string) => { localStorage.setItem(key, id); changed() },
-    forget: () => { localStorage.removeItem(key); changed() },
-  }
+/** This browser's sign-ins, as kept now (read afresh: another tab may have changed them). */
+const signIns = () => makeSignIns(localStorage, sessionStorage)
+
+/** This tab's household's key (null: none: it joins or picks one). Forgotten when the server no longer
+ * knows it: that sign-in goes, the others stay. */
+export const device = {
+  get: () => signIns().active()?.key ?? null,
+  forget: () => { const s = signIns(), id = s.activeId(); if (id !== null) s.remove(id); changed() },
 }
-
-export const device = stored('nightcap.device')
-export const profile = stored('nightcap.profile')
+/** The profile watching in this tab's household. */
+export const profile = {
+  get: () => signIns().active()?.profile ?? null,
+  set: (id: string) => { signIns().setProfile(id); changed() },
+  forget: () => { signIns().setProfile(null); changed() },
+}
 
 // The admin session the admin profile's PIN unlocks: kept for this
 // tab only, so closing it locks admin again; it also ends on the server after 30 idle minutes.
@@ -38,37 +50,69 @@ export class AdminLocked extends Said {
 
 // Screens listen for this to notice the device key or profile changing (or being dropped).
 const listeners = new Set<() => void>()
-function changed() { listeners.forEach(l => l()) }
+let seen = ''
+function changed() {
+  try { seen = fingerprint(signIns().active()) } catch { /* storage blocked */ }
+  listeners.forEach(l => l())
+}
 export function onIdentityChange(l: () => void) {
   listeners.add(l)
   return () => { listeners.delete(l) }
+}
+// (Another tab signed out of this tab's household, or removed it, or its key or profile changed there.)
+if (typeof window !== 'undefined') {
+  try { seen = fingerprint(signIns().active()) } catch { /* storage blocked */ }
+  addEventListener('storage', e => {
+    if (e.storageArea !== localStorage || (e.key !== null && !e.key.startsWith('nightcap.signIn'))) return
+    let now = ''
+    try { now = fingerprint(signIns().active()) } catch { /* storage blocked */ }
+    if (now !== seen) changed()
+  })
 }
 
 export class NotSignedIn extends Said {
   constructor() { super('This browser needs to join its household again.') }
 }
 
-/** Who's asking, for the server: this browser's key and the profile watching. */
-function whoHeaders(init?: HeadersInit) {
+/** Who's asking, for the server: this browser's key and the profile watching. [owner]: the owner key too
+ * (see ownerKeyFor). */
+function whoHeaders(init?: HeadersInit, owner: string | null = null) {
   const headers = new Headers(init)
   const key = device.get(), p = profile.get()
   if (key) headers.set('X-Device-Key', key)
   if (p) headers.set('X-Profile', p)
   const admin = adminSession.get()
   if (admin) headers.set('X-Admin-Session', admin)
+  if (owner) headers.set('X-Owner-Key', owner)
   return headers
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = whoHeaders(init?.headers)
+/** An answer for the household this tab has switched away from since it was asked: never used. */
+export class SwitchedAway extends Said {
+  constructor() { super('This tab moved to another household.') }
+}
+
+/** [asAdmin]: a page load that needs the household's admin (the owner key goes with it, when it may). */
+async function call<T>(path: string, init?: RequestInit, asAdmin = false): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const owner = await ownerKeyFor(path, method, asAdmin)
+  const headers = whoHeaders(init?.headers, owner)
+  // (The sign-in it was asked as: an answer for another household's, switched from meanwhile, changes nothing
+  // here, and isn't used.)
+  const asked = headers.get('X-Device-Key')
   // Always check with the server: answers may be kept a minute (max-age), and right after a change
   // (marked watched, a setting) the page must show the new state, not the kept one.
   const res = await fetch(path, { cache: 'no-cache', ...init, headers }).catch(e => { throw offline(e) })
+  // (A household route says it took the owner key as none (wrong, or held back after too many wrong ones):
+  // never sent again, in any tab: each one is counted against the owner's tries.)
+  if (res.headers.get('X-Owner-Key') === 'refused') dropOwnerKey()
+  if (asked !== device.get()) throw new SwitchedAway()
   if (res.headers.get('X-Join-Again')) {
-    // This browser's key isn't known (any more): join the household again.
-    forgetKept()
-    profile.forget()
-    device.forget()
+    // This browser's key isn't known (any more) in this household: that sign-in goes (the others stay).
+    if (asked !== null && asked === device.get()) {
+      forgetKept()
+      device.forget()
+    }
     throw new NotSignedIn()
   }
   if (res.headers.get('X-Admin-Locked') || res.headers.get('X-Admin-Pin-Unset')) {
@@ -76,7 +120,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     adminSession.forget()
     throw new AdminLocked(!!res.headers.get('X-Admin-Pin-Unset'))
   }
-  if (res.headers.get('X-Profile-Unknown')) {
+  if (res.headers.get('X-Profile-Unknown') && asked === device.get()) {
     // The server doesn't know this profile any more: ask who's watching again.
     const p = profile.get()
     if (p) forgetKept(p)
@@ -85,8 +129,13 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   // An answer that isn't JSON (a page from a proxy, a server half-way through restarting) is an
   // error, not an empty answer: screens show it instead of breaking on missing fields.
   const { body, kind } = await read(res)
-  if (!res.ok) throw new ApiError(body?.error ?? `Request failed (${res.status})`, res.status, kind, res.headers)
+  // (Live TV not ready on the server (its extension still loading, not loaded, or the channel not openable
+  // now): "try again later", not a failure.)
+  if (res.status === 503 && /^\/(livetv|household\/livetv)\//.test(path)) throw new LiveStarting(retryAfterMs(res.headers), body?.reason, body?.error)
+  if (!res.ok) throw new ApiError(body?.error ?? `Request failed (${res.status})`, res.status, kind, res.headers, body)
   if (body === undefined || body === null || typeof body !== 'object') throw new ApiError('The server answered something unexpected', res.status, kind, res.headers)
+  // (The owner key sent, and the household's admin status says it wasn't the owner's: refused.)
+  if (owner && path === '/household/admin.json' && (body as { owner?: unknown }).owner !== true) dropOwnerKey()
   return body as T
 }
 
@@ -104,6 +153,8 @@ async function failed(res: Response, fallback: string) {
 }
 
 export const get = <T>(path: string) => call<T>(path)
+/** A page load that needs the household's admin: the owner key goes with it, when it may (ownerKeyFor). */
+const getAsAdmin = <T>(path: string) => call<T>(path, undefined, true)
 
 export const post = <T>(path: string, body: unknown) =>
   call<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -139,27 +190,160 @@ function installId() {
   return id
 }
 
-/** Joins a household (by picking it, or by its code) and keeps the key the server hands out. */
-export async function join(how: { household: string } | { code: string }) {
-  const r = await post<{ household: Household; key: string }>('/join',
-    { ...how, device: deviceName(), kind: 'browser', install: installId() })
-  // Joining another household: this browser leaves the one it was in (its old key stops working).
-  // Only once the new one has let it in, so a wrong code doesn't leave it in neither.
-  if (device.get()) await post<Ok>('/launcher/leave', {}).catch(() => {})
-  forgetKept()
-  device.set(r.key)
-  return r.household
+/** Joins a household (by picking it, or by its code) and keeps the key the server hands out, alongside the
+ * households joined before (none is left): this tab uses it now, as a switch does. [name]: what this
+ * browser is called there (its Devices page), else "Chrome on macOS" and the like. */
+export async function join(how: { household: string } | { code: string }, name = deviceName()) {
+  const r = await post<{ household: Household; key: string; madeRoom?: string }>('/join', { ...how, device: name, kind: 'browser', install: installId() })
+  // (Only once the new one has let it in, so a wrong code changes nothing.)
+  await leaveTab()
+  const s = signIns()
+  s.add({ id: r.household.id, name: r.household.name ?? null, key: r.key })
+  // (A household full of devices: the server removed a long-unused browser to let this one in. Said, once the
+  // app has opened in the household.)
+  if (typeof r.madeRoom === 'string' && r.madeRoom) noticeAfterReload(madeRoomWords(r.madeRoom))
+  changed()
+  return { ...r.household, madeRoom: r.madeRoom ?? null }
 }
 
-/** "Sign out of this browser": it leaves its household (the server removes it, so its key stops
- * working), and everything the app kept in this browser goes. */
-export async function signOut() {
-  await post<Ok>('/launcher/leave', {}).catch(() => {})
-  for (const store of [localStorage, sessionStorage]) {
-    try { Object.keys(store).filter(k => k.startsWith('nightcap.')).forEach(k => store.removeItem(k)) } catch { /* storage blocked */ }
-  }
+/** What's said when joining removed a long-unused browser to make room. */
+export const madeRoomWords = (name: string) => `Made room by removing ${name}, unused for a while`
+
+/** This browser's households (the active one's [active] true), the one used last first. */
+export function myHouseholds(): (SignIn & { active: boolean })[] {
+  const s = signIns()
+  const id = s.activeId()
+  return s.all().map(x => ({ ...x, active: x.id === id })).sort((a, b) => (b.at - a.at) || (Number(b.active) - Number(a.active)))
+}
+
+/** This tab moves to another of this browser's households, as a sign-in change: a watch party is left
+ * (ended, for its host) first, and what was kept for the last one goes; the app shows the new one. */
+export async function switchHousehold(id: string) {
+  const s = signIns()
+  if (s.activeId() === id || !s.all().some(x => x.id === id)) return
+  await leaveTab()
+  signIns().use(id)
   changed()
 }
+
+/** Which household each sign-in is, as the server says it (profiles.json, asked with each one's own key): the
+ * one kept from before households were told apart named and identified, every name brought up to date, and one
+ * kept twice for a household (the same household joined again) kept once, the one whose key still works. A key
+ * the server no longer knows: that sign-in goes. */
+export async function identifyAll() {
+  for (const { key } of signIns().all()) {
+    // (By key: one found twice may have gone meanwhile.)
+    if (!signIns().all().some(x => x.key === key)) continue
+    const res = await fetch('/launcher/profiles.json', { cache: 'no-cache', headers: { 'X-Device-Key': key } }).catch(() => null)
+    if (!res) continue
+    if (res.headers.get('X-Join-Again')) {
+      // (Not this tab's: its own calls handle that.)
+      const gone = signIns().all().find(x => x.key === key)
+      if (gone && key !== device.get()) { signIns().remove(gone.id); changed() }
+      continue
+    }
+    const body = res.ok ? await res.json().catch(() => null) : null
+    noteHousehold(key, body?.household)
+  }
+}
+
+/** profiles.json's household for the sign-in with [key]: kept as its id and name. */
+function noteHousehold(key: string | null, h: unknown) {
+  const x = h as { id?: unknown; name?: unknown } | null
+  if (!key || !x || typeof x.id !== 'string' || !x.id) return
+  if (signIns().identify(key, x.id, typeof x.name === 'string' ? x.name : null)) changed()
+}
+
+/** This tab sets its household aside to join another (it stays joined: switched back to from the list). */
+export async function joinAnother() {
+  await leaveTab()
+  signIns().leave()
+  changed()
+}
+
+/** What this tab had of its household goes (not its sign-in): a watch party left first, then its party
+ * state, what was kept to show at once, and the admin's unlock. */
+async function leaveTab() {
+  if (device.get()) await beforeLeaving()
+  // (This household's party state only: another household's, in another tab, is its own. scope.ts. What's
+  // kept to show at once is per household: kept for when it's switched back to.)
+  for (const store of [localStorage, sessionStorage]) forgetWhere(store, k => k.startsWith(scopePrefix()))
+  adminSession.forget()
+}
+
+/** The app opened afresh at [path] in this tab's household now: after a switch, a join or a sign-out, so
+ * everything of the last one (its watch party's tabs and channel, what screens hold) is gone. */
+export function reloadAt(path: string) {
+  location.replace(`${import.meta.env.BASE_URL}${path.replace(/^\//, '')}`)
+}
+
+const signingOut: (() => Promise<unknown>)[] = []
+/** Kept when signing out (party/client.ts KEYS.pendingEnd, under its household: scope.ts). */
+const KEEP_SIGNED_OUT = '.pendingEnd'
+/** [fn] runs first when this browser signs out, joins another household or switches to one (a watch party is
+ * left), waited for at most 3 s. */
+export function beforeSignOut(fn: () => Promise<unknown>) { signingOut.push(fn) }
+const beforeLeaving = () => Promise.race([Promise.allSettled(signingOut.map(f => f())), new Promise(done => setTimeout(done, 3000))])
+
+/** Takes the keys [which] picks out of [store], except a watch party's End still on its way (its host's
+ * friends mustn't wait half an hour). */
+export function forgetWhere(store: Pick<Storage, 'removeItem'> & { [k: string]: unknown }, which: (k: string) => boolean) {
+  try { Object.keys(store).filter(k => which(k) && !(k.startsWith('nightcap.party.') && k.endsWith(KEEP_SIGNED_OUT))).forEach(k => store.removeItem(k)) } catch { /* storage blocked */ }
+}
+
+/** "Sign out of this browser": it leaves this tab's household (the server removes it, so its key stops
+ * working), and everything the app kept for it goes. The other households joined here stay. */
+export async function signOut() {
+  await beforeLeaving()
+  await post<Ok>('/launcher/leave', {}).catch(() => {})
+  const s = signIns(), id = s.activeId()
+  if (id !== null) s.remove(id)
+  // (This tab stays signed out: never into the household another tab used last. signIns.ts)
+  s.leave()
+  // What was kept for this household goes; other households' (their party, their profiles) stay. In this tab,
+  // everything but its signed-out mark: the admin's unlock, and the owner key (whoever uses the browser next
+  // isn't the owner).
+  forgetWhere(localStorage, k => k.startsWith(scopePrefix()) || (id !== null && k.startsWith(householdPrefix(id))))
+  forgetWhere(sessionStorage, k => k.startsWith('nightcap.') && k !== ACTIVE)
+  changed()
+}
+
+/** Another of this browser's households leaves (its key stops working there), and its sign-in goes. The one
+ * this tab uses: as signing out. */
+export async function leaveHousehold(id: string) {
+  const s = signIns()
+  if (s.activeId() === id) return signOut()
+  const it = s.all().find(x => x.id === id)
+  if (!it) return
+  // (As that household's device: its own key and profile, not this tab's.)
+  await fetch('/launcher/leave', { method: 'POST', cache: 'no-cache',
+    headers: { 'Content-Type': 'application/json', 'X-Device-Key': it.key, ...(it.profile ? { 'X-Profile': it.profile } : {}) }, body: '{}' }).catch(() => {})
+  signIns().remove(id)
+  changed()
+}
+
+/** The owner opens a household from the owner's page: the first time this browser joins it as "Server
+ * owner" (an invite of the owner's own, used at once), afterwards it just switches to it. */
+export async function openAsOwner(household: string): Promise<string | null> {
+  // (Each sign-in as the server says it: one kept from before households were told apart may be this one.)
+  if (signIns().all().some(x => x.id === EARLIER || x.name === null)) await identifyAll()
+  if (signIns().all().some(x => x.id === household)) { await switchHousehold(household); return null }
+  const invites = ownerInvites(household)
+  // (An open "Server owner" invite from an Open that didn't get through: its code was shown to nobody (only
+  // its hash is kept), so it's cancelled rather than left counting towards the household's open invites.)
+  const left = await invites.list().catch(() => [] as Invite[])
+  await Promise.all(left.filter(i => i.state === 'open' && i.label === OWNER_DEVICE && !i.for).map(i => invites.cancel(i.id).catch(() => {})))
+  const invite = await invites.make(OWNER_DEVICE)
+  try {
+    return (await join({ code: invite.code }, OWNER_DEVICE)).madeRoom
+  } catch (e) {
+    // (Not joined: the invite made for it goes too.)
+    await invites.cancel(invite.id).catch(() => {})
+    throw e
+  }
+}
+/** What the owner's browser is called in a household it opened. */
+export const OWNER_DEVICE = 'Server owner'
 
 /** What this browser is called on the household's Devices page ("Chrome on macOS"). */
 function deviceName() {
@@ -169,23 +353,29 @@ function deviceName() {
   return `${browser}${os ? ` on ${os}` : ''}`
 }
 
-/** The household's profiles, and which one is watching (none until one is chosen). */
-export async function profiles(): Promise<{ profiles: Profile[]; me?: Profile }> {
-  const r = await get<{ profiles: Profile[]; me: string | null }>('/launcher/profiles.json')
+/** The household's profiles, which one is watching (none until one is chosen), and the server's watch
+ * party settings ([party], read by party/lite.ts: unknown here). */
+export async function profiles(): Promise<{ profiles: Profile[]; me?: Profile; party: unknown }> {
+  const key = device.get()
+  const r = await get<{ profiles: Profile[]; me: string | null; party?: unknown; household?: unknown }>('/launcher/profiles.json')
+  // (Which household this sign-in is: named, and told apart from the others.)
+  noteHousehold(key, r.household)
   const id = profile.get() ?? r.me
-  return { profiles: r.profiles, me: r.profiles.find(p => p.id === id) }
+  return { profiles: r.profiles, me: r.profiles.find(p => p.id === id), party: r.party ?? null }
 }
 
 // ---------- Title, person and Browse pages ----------
 
-export const titlePage = (type: string, id: string) => get<Page>(`/launcher/title/${type}/${id}.json`)
-export const personPage = (id: string) => get<Page>(`/launcher/person/${id}.json`)
+// (Every part of a path from a title encoded: pathPart.ts.)
+const seg = pathPart
+export const titlePage = (type: string, id: string) => get<Page>(`/launcher/title/${seg(type)}/${seg(id)}.json`)
+export const personPage = (id: string) => get<Page>(`/launcher/person/${seg(id)}.json`)
 export const browsePage = (key: string) => get<Page>(`/launcher/browse/${encodeURIComponent(key)}.json`)
 
 /** Similar titles: the AI's picks once ready (ai: true, with the id of its answer), until then TMDB's own list. */
-export const similar = (type: string, id: string) => get<{ ai: boolean; items: Card[]; requestId?: string }>(`/launcher/similar/${type}/${id}.json`)
+export const similar = (type: string, id: string) => get<{ ai: boolean; items: Card[]; requestId?: string }>(`/launcher/similar/${seg(type)}/${seg(id)}.json`)
 /** Works out the AI's picks for More like this now (a few seconds); TMDB's list again without the AI. */
-export const rankSimilar = (type: string, id: string) => post<{ ai: boolean; items: Card[]; requestId?: string }>(`/launcher/similar/${type}/${id}/rank`, {})
+export const rankSimilar = (type: string, id: string) => post<{ ai: boolean; items: Card[]; requestId?: string }>(`/launcher/similar/${seg(type)}/${seg(id)}/rank`, {})
 
 // ---------- Watch state ----------
 
@@ -210,9 +400,14 @@ export const opened = (id: string, origin: string, row?: string, slot?: number, 
 /** Ranked sources and subtitles; [binge] keeps the same release through a season. Slow: add-ons take a while.
  * [audio]: always sent: the language picked in the player ("hi"), "*" for the one saved for this show, or
  * "" after the profile's own was picked (the server puts files in it first). */
-export const play = (type: string, vid: string, o: { binge?: string | null; more?: boolean; audio?: string | null } = {}) => {
-  const q = new URLSearchParams({ audio: o.audio ?? '*', ...(o.binge ? { binge: o.binge } : {}), ...(o.more ? { more: '1' } : {}) }).toString()
-  return get<Play>(`/launcher/play/${type}/${vid}.json?${q}`).then(devLinks)
+export const play = (type: string, vid: string, o: { binge?: string | null; more?: boolean; audio?: string | null; all?: boolean
+  again?: string; pending?: number; signal?: AbortSignal } = {}) => {
+  // (all: every add-on's (a watch party's); again: asked again under the links' token while add-ons are still
+  // answering, held by the server until one more has.)
+  const q = new URLSearchParams({ audio: o.audio ?? '*', ...(o.binge ? { binge: o.binge } : {}), ...(o.more ? { more: '1' } : {}),
+    ...(o.all ? { all: '1' } : {}), ...(o.again ? { again: o.again, pending: String(o.pending ?? 0) } : {}) }).toString()
+  // (A watch party's check calls its lookup off when it's no longer wanted.)
+  return call<Play>(`/launcher/play/${seg(type)}/${seg(vid)}.json?${q}`, o.signal ? { signal: o.signal } : undefined).then(devLinks)
 }
 
 export { askLink, linkPath, type LinkAnswer } from './player/link'
@@ -221,9 +416,12 @@ export { askLink, linkPath, type LinkAnswer } from './player/link'
 export const renewLinks = (token: string, runtimeMs: number) =>
   post<{ token: string; linksExpireAt: number }>('/launcher/play/renew', { token, runtimeMs })
 
-/** The audio languages each of these versions really has, read from its own track list (null: unread). */
-export const audioLanguages = (links: string[]) =>
-  post<{ languages: (string[] | null)[] }>('/launcher/audio-languages', { links: links.map(linkPath) })
+/** What each of these versions really is, read from its own file: its audio languages (null: unread), how long
+ * it runs (s, null: not known) and why it couldn't be read (null: it was). [fresh]: each link followed again
+ * (a version about to be switched to). */
+export const audioLanguages = (links: string[], fresh = false) =>
+  post<{ languages: (string[] | null)[]; seconds?: (number | null)[]; why?: (string | null)[] }>('/launcher/audio-languages',
+    { links: links.map(linkPath), ...(fresh ? { fresh: true } : {}) })
 
 /** A source that wouldn't play, so add-ons with many dead ones can be found (never "dead": a browser
  * can't tell a gone file from one it can't play). */
@@ -347,25 +545,12 @@ export type Device = { id: string; name: string; kind: 'tv' | 'browser'; joined:
 export const deviceKind = (d: Device): 'tv' | 'browser' =>
   d.kind === 'browser' || /chrome|safari|firefox|edge|browser|\bweb\b/i.test(d.name) ? 'browser' : 'tv'
 
-/** When a device joins again (after a server update, say), the server makes a new entry and the old
- * one stays, unused. Of entries of the same kind and name, the one used last is the device; the
- * others are left over. Returns the ids of those left over. */
-export function leftovers(list: Device[]) {
-  const latest = new Map<string, Device>()
-  const when = (d: Device) => new Date(d.lastUsed ?? d.joined).getTime()
-  for (const d of list) {
-    const k = `${deviceKind(d)}|${d.name.toLowerCase()}`
-    const seen = latest.get(k)
-    if (!seen || when(d) > when(seen)) latest.set(k, d)
-  }
-  const keep = new Set([...latest.values()].map(d => d.id))
-  return new Set(list.filter(d => !keep.has(d.id)).map(d => d.id))
-}
-
 /** Every TV and browser in the household (any device may list them). */
 export const devices = () => get<{ devices: Device[] }>('/household/devices.json').then(r => r.devices)
 /** The devices with what each is playing (the admin's Devices page); [activityUnavailable]: that couldn't be read. */
-export const devicesActivity = () => get<{ devices: Device[]; activityUnavailable?: boolean }>('/household/devices.json')
+export const devicesActivity = (poll = false) => (poll ? get : getAsAdmin)<{ devices: Device[]; activityUnavailable?: boolean }>('/household/devices.json')
+/** Removes the household's devices not used for [days] (at least 7; admin profile), never this one: their names. */
+export const removeUnusedDevices = (days: number) => post<{ removed: string[] }>('/household/devices/remove-unused', { days }).then(r => r.removed)
 /** Removes a device (admin profile): its key stops working at once. */
 export const removeDevice = (id: string) => post<Ok>(`/household/devices/${id}/remove`, {})
 /** A one-time sign-in code for a device that lost its key (admin profile): entered on it, it comes back
@@ -396,7 +581,7 @@ export type InviteMaker = {
 }
 /** The household's admin profile (unlocked with the PIN) makes invites for its own household. */
 export const adminInvites: InviteMaker = {
-  list: () => get<{ invites: Invite[] }>('/household/invites.json').then(r => r.invites),
+  list: () => getAsAdmin<{ invites: Invite[] }>('/household/invites.json').then(r => r.invites),
   make: label => post<NewInvite>('/household/invites', { label }),
   cancel: id => post<Ok>(`/household/invites/${id}/cancel`, {}),
   remove: id => post<Ok>(`/household/invites/${id}/remove`, {}),
@@ -406,7 +591,7 @@ export const adminInvites: InviteMaker = {
 
 export type Addon = { id: string; address: string; /** Only asked when nothing else is verified (a plugin), and asleep most of the time. */ lastResort?: boolean }
 export type Sources = {
-  aiostreams: Addon | null
+  /** Where streams come from: every one is asked at once. An AIOStreams of its own is one of them. */
   streamAddons: Addon[]
   subtitleAddons: Addon[]
   /** The household's AI. [provider] and [providerName] are null for a key saved without its
@@ -415,9 +600,6 @@ export type Sources = {
    * still works; spending isn't counted). */
   ai: { provider: string | null; providerName: string | null; key: string; model: string | null; baseUrl: string | null; price: [number, number] | null } | null
   providers: AiProvider[]
-  /** Nightcap's own AIOStreams (when the server runs one): the debrid services a key can be given
-   * for, and whether the household's streams come through it (not while an address of its own is set). */
-  nightcapAiostreams?: { available: boolean; inUse: boolean; services: { id: string; name: string; key: string | null }[] } | null
   failedLately: { addon: string; kind: 'lookup_failed' | 'lookup_timed_out' | 'wont_play'; times: number; last: string }[]
 }
 export type AddonKind = 'stream' | 'subtitle'
@@ -429,7 +611,7 @@ export type AiModel = { id: string; price: [number, number] | null; known: boole
 export type AiSave = { provider: string; key: string | null; model?: string; baseUrl?: string | null; price?: [number, number] | null }
 
 /** Where streams, subtitles and the AI come from (admin profile); addresses and keys come back masked. */
-export const sources = () => get<Sources>('/household/sources.json')
+export const sources = () => getAsAdmin<Sources>('/household/sources.json')
 
 // ---------- Live TV: watching (every profile) ----------
 
@@ -453,16 +635,50 @@ export type LiveBrowse = {
 }
 /** What a stream's handler needs to open it, as the list describes it (read only by the handler). */
 export type LiveRecipe = Record<string, unknown>
-export type LivePlay = { live: true; channel: LiveCard; streams: { url: string; name: string; hls: boolean; recipe?: LiveRecipe }[]; linksExpireAt?: number }
+/** [shareUrl] (development only): a stream's link as the server gave it, for a watch party (its [url]
+ * goes through the dev server). */
+export type LivePlay = { live: true; channel: LiveCard; streams: { url: string; name: string; hls: boolean; recipe?: LiveRecipe; shareUrl?: string }[]; linksExpireAt?: number }
 
 export const livePage = () => get<LivePage>('/livetv/page.json')
 export const liveBrowse = (q: { kind?: string; row?: string; countries?: string; languages?: string; q?: string; offset?: number; limit?: number }) => {
   const params = new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => [k, String(v)]))
   return get<LiveBrowse>(`/livetv/browse.json?${params}`)
 }
-export const livePlay = (channel: string) => get<LivePlay>(`/livetv/play/${encodeURIComponent(channel)}.json`)
+/** Why Live TV answered 503 ("reason"): its extension still loading as the server starts; not loaded (until the
+ * server restarts: its log says why); or this channel's streams not openable now. None or another: starting. */
+export type LiveNotReady = 'starting' | 'not_loaded' | 'cannot_open'
+/** Live TV not ready (503): the same again later may work; not a channel failing, never reported or hidden.
+ * [retryAfterMs]: when to ask again (starting: when the server's Retry-After says; the others: every minute).
+ * The words: starting's and cannot_open's the apps' own, not_loaded's the server's (shown as plain text). */
+export class LiveStarting extends Said {
+  reason: LiveNotReady
+  retryAfterMs: number
+  constructor(retryAfterMs = 60_000, reason?: unknown, said?: unknown) {
+    const why: LiveNotReady = reason === 'not_loaded' || reason === 'cannot_open' ? reason : 'starting'
+    super(why === 'cannot_open' ? "This channel can't be opened now. Trying again in a minute."
+      : why === 'not_loaded' ? (typeof said === 'string' && said.trim() ? said.trim() : "Live TV can't be loaded on this server now. Trying again in a minute.")
+      : 'Live TV is starting up, try again in a minute')
+    this.reason = why
+    this.retryAfterMs = why === 'starting' ? retryAfterMs : 60_000
+  }
+}
+const retryAfterMs = (h: Headers) => { const s = Number(h.get('Retry-After')); return Number.isFinite(s) && s > 0 ? s * 1000 : 60_000 }
+
+/** A ticket for the server's extension files (/app/extensions/{name}.js?t=): never logged. */
+export const extensionTicket = () => get<{ ticket: string; expiresAt: number }>('/extensions/ticket.json')
+  .catch(e => Promise.reject(e instanceof ApiError && e.status === 503 ? Object.assign(e, { retryAfterMs: retryAfterMs(e.headers) }) : e))
+setTicketSource(extensionTicket)
+
+/** A channel that isn't on any more: it ended, or a list read again changed it (the play's 404). */
+export class LiveGone extends Said {
+  constructor() { super('Not on any more. It has ended, or its list changed.') }
+}
+/** A channel's streams. A play may wait a while (up to 15 s) as the server reads an overdue list again; a
+ * page's muted preview ([preview]) isn't waited for. LiveGone: it's not on any more. */
+export const livePlay = (channel: string, preview = false) => get<LivePlay>(`/livetv/play/${encodeURIComponent(channel)}.json${preview ? '?preview=true' : ''}`)
+  .catch(e => Promise.reject(e instanceof ApiError && e.status === 404 ? new LiveGone() : e))
   // (In development, its links go through the dev server too, as a title's do: see devLinks.)
-  .then(p => (import.meta.env.DEV ? { ...p, streams: p.streams.map(x => ({ ...x, url: x.url.replace(/^https?:\/\/[^/]+(?=\/s\/)/, '') })) } : p))
+  .then(p => (import.meta.env.DEV ? { ...p, streams: p.streams.map(x => ({ ...x, url: x.url.replace(/^https?:\/\/[^/]+(?=\/s\/)/, ''), shareUrl: x.url })) } : p))
 export const liveFavourite = (channel: string, on: boolean) => post<Ok>('/livetv/favourite', { channel, on })
 export const liveWatching = (channel: string, seconds: number) => post<Ok>('/livetv/watching', { channel, seconds }).catch(() => {})
 export const liveFailed = (channel: string) => post<Ok>('/livetv/failed', { channel }).catch(() => {})
@@ -499,7 +715,7 @@ export type LiveTvSettings = {
   refreshChoices: number[]
   defaultRefreshMinutes: number
 }
-export const liveTv = () => get<LiveTvSettings>('/household/livetv.json')
+export const liveTv = () => getAsAdmin<LiveTvSettings>('/household/livetv.json')
 /** Adds a list: the server reads it at once (a few seconds); a 400 says why it couldn't. */
 export const addLiveTvList = (url: string, name?: string) =>
   post<LiveTvSettings>('/household/livetv/lists', { url, ...(name ? { name } : {}) })
@@ -512,15 +728,13 @@ export const setLiveTvListSettings = (id: string, refreshMinutes: number | null,
 export const setLiveTvPlaces = (countries: string[], languages: string[]) =>
   post<LiveTvSettings>('/household/livetv/places', { countries, languages })
 // Each change answers with the whole sources.json again.
-export const setAiostreams = (url: string | null) => post<Sources>('/household/sources/aiostreams', { url })
+/** An add-on, after the others of its kind (a stream add-on: last in the order). */
 export const addAddon = (kind: AddonKind, url: string) => post<Sources>(`/household/sources/addons/${kind}`, { url })
 export const removeAddon = (kind: AddonKind, id: string) => post<Sources>(`/household/sources/addons/${kind}/${id}/remove`, {})
 export const setAi = (body: AiSave) => post<Sources>('/household/sources/ai', body)
 /** The chat models [key] can use (no key: the saved one, when it's that provider's). */
 export const aiModels = (provider: string, key?: string | null, baseUrl?: string | null) =>
   post<{ models: AiModel[] }>('/household/sources/ai/models', { provider, ...(key ? { key } : {}), ...(baseUrl ? { baseUrl } : {}) }).then(r => r.models)
-/** A debrid service's key for Nightcap's AIOStreams (null removes it); its setup there is updated at once. */
-export const setDebridKey = (service: string, key: string | null) => post<Sources>(`/household/sources/debrid/${service}`, { key })
 
 export type TestResult = { ok: boolean; name?: string; version?: string; error?: string; lastResort?: boolean }
 /** Tests a saved source ({what, id?}), or one before it's saved ({what, url}; {what: 'ai', provider, key,
@@ -601,11 +815,62 @@ export async function sentThumb(id: string) {
 try { localStorage.removeItem('nightcap.owner') } catch { /* storage blocked */ }
 export const ownerKey = {
   get: () => { try { return sessionStorage.getItem('nightcap.owner') } catch { return null } },
-  set: (key: string) => { try { sessionStorage.setItem('nightcap.owner', key) } catch { /* storage blocked */ } },
-  forget: () => { try { sessionStorage.removeItem('nightcap.owner') } catch { /* storage blocked */ } },
+  // (A key given anew: not sent on household calls until the owner's pages have taken it.)
+  set: (key: string) => { try { sessionStorage.setItem('nightcap.owner', key); sessionStorage.removeItem(OWNER_OK) } catch { /* storage blocked */ } },
+  /** Locks the owner tools: in this tab, and every other tab of this browser too. */
+  forget: () => dropOwnerKey(),
+}
+/** When the owner's pages last took this tab's key (ms); gone when they, or a household, refuse it. */
+const OWNER_OK = 'nightcap.owner.ok'
+const ownerKeyTaken = (ok: boolean) => { try { if (ok) sessionStorage.setItem(OWNER_OK, String(Date.now())); else sessionStorage.removeItem(OWNER_OK) } catch { /* storage blocked */ } }
+/** How long a key the owner's pages took is trusted before it's checked with them again. */
+export const OWNER_RECHECK_MS = 60_000
+
+/** The owner key dropped (refused, or the tools locked): in this tab, and told to the others (never the key
+ * itself: only that it's dropped). */
+function dropOwnerKey(tell = true) {
+  try { sessionStorage.removeItem('nightcap.owner'); sessionStorage.removeItem(OWNER_OK) } catch { /* storage blocked */ }
+  if (tell) ownerNews?.post()
+}
+const ownerNews: { post(): void } | null = (() => {
+  const hear = () => dropOwnerKey(false)
+  if (typeof BroadcastChannel === 'function') {
+    const c = new BroadcastChannel('nightcap.owner')
+    c.onmessage = e => { if (e.data === 'drop') hear() }
+    return { post: () => c.postMessage('drop') }
+  }
+  if (typeof window === 'undefined') return null
+  const KEY = 'nightcap.owner.drop'
+  addEventListener('storage', e => { if (e.key === KEY && e.newValue) hear() })
+  return { post: () => { try { localStorage.setItem(KEY, String(Math.random())); localStorage.removeItem(KEY) } catch { /* storage blocked */ } } }
+})()
+
+/** Whether [path] is one of a household's admin routes (where the owner key makes the owner its admin). */
+const adminRoute = (path: string) => path.startsWith('/household/') || path === '/launcher/account' || path === '/launcher/profiles' ||
+  path === '/launcher/profiles/delete' || path === '/stats.json'
+
+/** The owner key to send with a household call, or null. Only on what needs the admin: an action (a POST to an
+ * admin route) or a page load that asks for it ([asAdmin]), never a poll or a viewer's call; only while the
+ * owner is signed in in this tab and the owner's pages took the key, checked with them again when that was
+ * over a minute ago (every wrong key a household is sent counts against the owner's tries there). The server
+ * lets the owner act as the household's admin with it, with no PIN. */
+export async function ownerKeyFor(path: string, method: string, asAdmin: boolean): Promise<string | null> {
+  if (!adminRoute(path) || !(method === 'POST' || asAdmin)) return null
+  const key = ownerKey.get()
+  let at: number
+  try { at = Number(sessionStorage.getItem(OWNER_OK) ?? 0) } catch { return null }
+  if (!key || !at) return null
+  if (Date.now() - at > OWNER_RECHECK_MS) {
+    // (A cheap owner call: taken, the key goes; refused, it's dropped everywhere.)
+    try { await ownerVersion() } catch { return null }
+  }
+  return ownerKey.get()
 }
 
-export class WrongOwnerKey extends Said {}
+export class WrongOwnerKey extends Said {
+  /** Whether a key was given (none: the owner's pages simply asked for one). */
+  hadKey = false
+}
 
 async function owner<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -614,8 +879,15 @@ async function owner<T>(path: string, body?: unknown): Promise<T> {
     headers: { 'X-Owner-Key': ownerKey.get() ?? '', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   }).catch(e => { throw offline(e) })
-  if (res.status === 403) throw new WrongOwnerKey(await ownerRefusal(res))
+  // (Refused: not sent on household calls any more, in any tab.)
+  if (res.status === 403) {
+    const e = new WrongOwnerKey(await ownerRefusal(res))
+    e.hadKey = !!ownerKey.get()
+    dropOwnerKey()
+    throw e
+  }
   if (!res.ok) throw await failed(res, 'Request failed')
+  ownerKeyTaken(true)
   return (await read(res)).body as T
 }
 
@@ -645,6 +917,22 @@ export const ownerRename = (id: string, name: string) => owner<Ok>(`/server/hous
 export const ownerDelete = (id: string, confirm: string) => owner<Ok>(`/server/households/${id}/delete`, { confirm })
 export const ownerProfiles = (id: string) => owner<{ profiles: Profile[] }>(`/server/households/${id}/profiles.json`).then(r => r.profiles)
 export const ownerSetAdmin = (id: string, profileId: string) => owner<Ok>(`/server/households/${id}/admin`, { profile: profileId })
+/** This server's own watch party relay, as its owner's page shows it (never its secret): where TVs start
+ * parties. [note]: what to know about it (a home network relay), or null. */
+export type ServerRelay = { url: string; name: string; home: boolean; relayId: string; keyId: string }
+export type ServerRelayPage = { relay: ServerRelay | null; note: string | null }
+export const ownerPartyRelay = () => owner<ServerRelayPage>('/server/party/relay.json')
+/** Saves the relay in a connection code (the relay's setup makes it) as this server's; answers as GET. */
+export const ownerSavePartyRelay = (code: string) => owner<ServerRelayPage>('/server/party/relay', { code })
+/** No relay for this server: its TVs start no parties (they may still join the households' own). */
+export const ownerTurnOffPartyRelay = () => owner<ServerRelayPage>('/server/party/relay/delete', {})
+/** Why a connection code wasn't saved: the server's own words (what's wrong with the code, too many changes, no
+ * SECRETS_KEY to keep its secret), else the usual ones. */
+export function relayRefusal(e: unknown): string {
+  if (e instanceof ApiError && e.body === 'json' && (e.status === 400 || e.status === 429 || e.status === 503) && e.message) return e.message
+  return errorWords(e)
+}
+
 /** The owner's way to make, list and cancel one household's invites. */
 export const ownerInvites = (household: string): InviteMaker => ({
   list: () => owner<{ invites: Invite[] }>(`/server/households/${household}/invites.json`).then(r => r.invites),
@@ -706,7 +994,9 @@ export async function ownerImport(file: File, password: string, how: { check: tr
 // ---------- The admin PIN ----------
 
 /** Whether the admin profile has a PIN, and whether this tab is unlocked now. */
-export const adminStatus = () => get<{ pinSet: boolean; unlocked: boolean }>('/household/admin.json')
+export const adminStatus = () => getAsAdmin<AdminStatus>('/household/admin.json')
+/** [owner]: unlocked as the server owner (the owner key, signed in in this tab), with no PIN. */
+export type AdminStatus = { pinSet: boolean; unlocked: boolean; owner?: boolean }
 
 export class WrongPin extends Said {
   triesLeft: number
@@ -747,3 +1037,26 @@ export async function adminLock() {
 
 /** The owner clears a household admin profile's forgotten PIN. */
 export const ownerResetPin = (id: string) => owner<Ok>(`/server/households/${id}/admin-pin/reset`, {})
+
+// ---------- Watch party: the household's party relays ----------
+
+/** What the server found when it asked a relay: none (it answered as one, or it's a home one never asked). */
+export type RelayWarning = 'unreachable' | 'not_a_relay' | 'not_public'
+export type PartyRelay = { url: string; name: string; home: boolean; warning: RelayWarning | null }
+/** The household's party relays (up to 5, for joining friends' parties) and this server's own relay
+ * (null: this server can't start parties). A save also says which relays it couldn't check. */
+export type PartyRelays = {
+  relays: PartyRelay[]
+  host: { url: string; name: string; home: boolean } | null
+  warnings?: { url: string; warning: RelayWarning; message: string }[]
+}
+export const partyRelays = () => get<PartyRelays>('/launcher/party/relays')
+/** A ticket to start one party room on this server's relay (for 5 minutes), with the relay it's for:
+ * read by party/relayHttp.ts ticketOf. 503 not_setup: the server has no party relay. */
+export const partyTicket = (signal: AbortSignal) => call<unknown>('/launcher/party/ticket', { method: 'POST', signal })
+/** Saves the whole list (in its order): any profile may. Refused whole, with the entry at fault
+ * (ApiError.data.index, 0-based; null for the list itself). */
+export const savePartyRelays = (relays: { url: string; name?: string }[]) =>
+  // (The server asks each new relay as it saves: a few seconds at most; past 15 s it's stuck.)
+  call<PartyRelays>('/launcher/party/relays', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(relaysBody(relays)), signal: AbortSignal.timeout(15_000) })

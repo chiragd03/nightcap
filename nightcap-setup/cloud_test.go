@@ -12,24 +12,22 @@ import (
 	"github.com/muesli/termenv"
 )
 
-func cloudSample(ownAIO bool) bundle {
+func cloudSample() bundle {
 	p := samplePlan("cloudrun", "cloud", false)
 	p.db = connPlan{url: "postgresql://postgres.abcd:p%23w@aws-1-ca-central-1.pooler.supabase.com:5432/postgres", where: "pooler"}
-	p.keys.ownAIO = ownAIO
 	p.cloud = cloudPlan{project: "nightcap-test01", region: "us-east1", newProject: true}
 	return makeBundle(p, false)
 }
 
 func TestCloudService(t *testing.T) {
-	b := cloudSample(true)
-	svc := b.cloudService("nightcap", "docker.io/x/nightcap@sha256:aa", "docker.io/viren070/aiostreams@sha256:bb",
-		"https://nightcap-123.us-east1.run.app", "postgresql://aiostreams_nightcap.abcd:pw@h:5432/postgres")
+	b := cloudSample()
+	svc := b.cloudService("nightcap", "docker.io/x/nightcap@sha256:aa", "https://nightcap-123.us-east1.run.app")
 	data, _ := json.Marshal(svc)
 	j := string(data)
 	for _, want := range []string{`"run.googleapis.com/invoker-iam-disabled":"true"`, `"autoscaling.knative.dev/maxScale":"1"`,
-		`"name":"server"`, `"containerPort":8080`, `"name":"aiostreams"`, `"value":"http://localhost:3000"`,
+		`"name":"server"`, `"containerPort":8080`,
 		`{"name":"PUBLIC_URL","value":"https://nightcap-123.us-east1.run.app"}`, `{"name":"MODE","value":"cloud"}`,
-		`{"name":"TRUSTED_PROXY","value":"1"}`, `"DATABASE_URI"`, `"namespace":"nightcap-test01"`} {
+		`{"name":"TRUSTED_PROXY","value":"1"}`, `"namespace":"nightcap-test01"`} {
 		if !strings.Contains(j, want) {
 			t.Errorf("the service hasn't %s", want)
 		}
@@ -38,21 +36,14 @@ func TestCloudService(t *testing.T) {
 	if strings.Contains(j, `{"name":"PORT","value":"7171"}`) {
 		t.Error("the server is given PORT")
 	}
-	if j := string(must(json.Marshal(cloudSample(false).cloudService("n", "s", "a", "u", "")))); strings.Contains(j, "aiostreams") {
-		t.Error("a sidecar without the stream finder")
+	if strings.Contains(strings.ToLower(j), "aiostreams") || strings.Count(j, `"image"`) != 1 {
+		t.Error("more than the server in the service")
 	}
 }
 
 func must(b []byte, _ error) []byte { return b }
 
 func TestCloudHelpers(t *testing.T) {
-	u, err := aioDatabaseURI("postgresql://postgres.abcd:secret@pooler.example.com:5432/postgres?sslmode=require", "aiostreams_home", "pw123")
-	if err != nil || u != "postgresql://aiostreams_home.abcd:pw123@pooler.example.com:5432/postgres?sslmode=require" {
-		t.Errorf("aioDatabaseURI: %q %v", u, err)
-	}
-	if u, _ := aioDatabaseURI("postgresql://me:secret@db.example.com/nightcap", "aiostreams_home", "pw"); !strings.HasPrefix(u, "postgresql://aiostreams_home:pw@") {
-		t.Errorf("plain user: %q", u)
-	}
 	for host, want := range map[string]bool{"db.example.com": true, "localhost": false, "127.0.0.1": false, "192.168.1.20": false, "10.0.0.5": false, "db": false, "34.1.2.3": true} {
 		if reachableFromGoogle(host) != want {
 			t.Errorf("reachableFromGoogle(%q) = %v", host, !want)
@@ -187,14 +178,14 @@ func TestAmd64ImageLive(t *testing.T) {
 	if os.Getenv("NIGHTCAP_NET") == "" {
 		t.Skip("set NIGHTCAP_NET=1 to ask Docker Hub")
 	}
-	for _, ref := range []string{"docker.io/chiragdahiya3/nightcap:latest", cloudAIOImage} {
+	for _, ref := range []string{"docker.io/chiragdahiya3/nightcap:latest"} {
 		got, err := amd64Image(context.Background(), ref)
 		t.Logf("%s → %s %v", ref, got, err)
 		if err != nil || !strings.Contains(got, "@sha256:") {
 			t.Errorf("%s: %q %v", ref, got, err)
 		}
 	}
-	if _, err := amd64Image(context.Background(), "ghcr.io/viren070/aiostreams:v2.37.0"); err == nil {
+	if _, err := amd64Image(context.Background(), "ghcr.io/chiragd03/nightcap:latest"); err == nil {
 		t.Error("ghcr.io taken")
 	}
 }

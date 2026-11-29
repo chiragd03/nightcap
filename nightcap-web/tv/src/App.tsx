@@ -6,6 +6,9 @@ import * as store from './store'
 import Connect, { connectInFront } from './screens/Connect'
 import { askWhoIsWatching } from './screens/Profiles'
 import { isPlaying } from './playing'
+import { whenPartyStarted } from './party/lite'
+import { openParty } from './party/open'
+import { later, notify } from './ui/Notice'
 
 /** Away this long counts as the TV having slept. The Android TV is told when the
  * screen goes off; a web app is only told it's hidden, which is also another app or input being
@@ -16,7 +19,9 @@ const SLEPT_MS = 5 * 60_000
  * - A TV the server forgets goes to Connect with nothing to go back to, checked on every
  *   answer and each time the app comes back to the front (not only at start, as on Android).
  * - While hidden the app is blank, so waking never flashes a stale screen. Back after
- *   sleeping, with more than one profile: Who's watching first. */
+ *   sleeping, with more than one profile: Who's watching first.
+ * - The host started the watch party: a guest's room opens over whatever's in front, but a player (only
+ *   told, not taken away from it), or Nightcap hidden (told on the next screen), NightcapApp.kt:80-86. */
 export function Watchers() {
   const nav = useNav()
   useEffect(() => {
@@ -42,6 +47,11 @@ export function Watchers() {
       if (!connectInFront && profiles.shouldAsk()) askWhoIsWatching(nav.push, true)
     }
     document.addEventListener('visibilitychange', onVisibility)
+    whenPartyStarted(words => {
+      if (document.visibilityState !== 'visible') later(words)
+      else if (isPlaying()) notify(words)
+      else openParty(nav, true)
+    })
     return () => document.removeEventListener('visibilitychange', onVisibility)
   }, [nav])
   return null

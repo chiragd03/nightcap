@@ -11,11 +11,14 @@ export class ApiError extends Error {
   status: number
   body: Body
   headers: Headers
-  constructor(message: string, status: number, body: Body, headers: Headers) {
+  /** The answer's JSON, for answers that say more than words (which party relay a refusal is about). */
+  data: unknown
+  constructor(message: string, status: number, body: Body, headers: Headers, data?: unknown) {
     super(message)
     this.status = status
     this.body = body
     this.headers = headers
+    this.data = data
   }
 }
 

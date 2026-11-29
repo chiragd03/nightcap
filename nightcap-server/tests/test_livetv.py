@@ -5,12 +5,16 @@ The lists here are made up: their addresses are example.invalid, nothing real.
 """
 
 import os
+import threading
+import time
+from datetime import datetime, timezone
 import unittest
 from unittest import mock
 
 os.environ.setdefault("TMDB_API_KEY", "test")
 
 from nightcap import livetv  # noqa: E402
+from nightcap.errors import NotFound  # noqa: E402
 from nightcap.livetv import NotAList, clean_name, kind_of, merge, monogram, parse  # noqa: E402
 
 LIST = """﻿#EXTM3U x-tvg-url="https://example.invalid/guide.xml"
@@ -228,14 +232,14 @@ class OwnLists(unittest.TestCase):
         old = livetv.get_text
         try:
             livetv.get_text = lambda *a, **k: text
-            with mock.patch.object(livetv, "extension", Extension):
+            with mock.patch.object(livetv, "_extension", return_value=Extension):
                 lines, how, found = livetv._read("https://example.invalid/list.m3u")
                 self.assertIn({"name": "x-row", "count": 6}, found)
                 self.assertEqual(how, {"known": {"a": 1}})
                 self.assertNotIn("No offset", [x["name"] for x in lines])      # names one it hasn't
                 door = next(c for c in merge(lines) if c["name"] == "Front door")
                 self.assertEqual(door["streams"], [{"u": "https://example.invalid/c/3.m3u8", "r": "known"}])
-            with mock.patch.object(livetv, "extension", None):
+            with mock.patch.object(livetv, "_extension", return_value=None):
                 names = [x["name"] for x in livetv._read("https://example.invalid/list.m3u")[0]]
             self.assertIn("Front door", names)          # (without it, the attribute is just an attribute)
         finally:
@@ -353,6 +357,409 @@ class Grouping(unittest.TestCase):
         self.assertEqual(len({m["id"] for m in final["channels"]}), 2)    # each channel its own item
         self.assertNotIn("channels", cards[2])                            # one item: a plain card
         self.assertNotIn("example.invalid", str(cards))
+
+
+class PlayAnswerTest(unittest.TestCase):
+    """A channel's play answer: the streams' own addresses; only the extension's behind playback links."""
+
+    def answer(self, found, extension=None):
+        ch = {"id": "c1", "name": "DW News"}
+        issued = lambda a, *_: {**a, "linksExpireAt": 1, "streams": [{**s, "url": "https://me/s/t/0"} for s in a["streams"]]}
+        with mock.patch.object(livetv, "_fresh_before_play"), \
+                mock.patch.object(livetv, "_channel", return_value=ch), \
+                mock.patch.object(livetv, "state", return_value="live"), \
+                mock.patch.object(livetv, "_streams", return_value=found), \
+                mock.patch.object(livetv, "_card", return_value={"id": "c1"}), \
+                mock.patch.object(livetv, "me", return_value="p1"), \
+                mock.patch.object(livetv.store, "livetv_favourites", return_value=set()), \
+                mock.patch.object(livetv, "_extension", return_value=extension), \
+                mock.patch.object(livetv.playlinks, "issue", side_effect=issued) as issue:
+            return livetv.play("a1", "c1", "d1", "https://me"), issue
+
+    def test_own_addresses(self):
+        got, issue = self.answer([("https://example.invalid/dw/1080.m3u8", None), ("https://example.invalid/dw.ts", None)])
+        self.assertEqual([s["url"] for s in got["streams"]], ["https://example.invalid/dw/1080.m3u8", "https://example.invalid/dw.ts"])
+        self.assertEqual([s["hls"] for s in got["streams"]], [True, False])
+        self.assertNotIn("linksExpireAt", got)
+        issue.assert_not_called()
+
+    def test_extension_streams_keep_their_place(self):
+        ext = mock.Mock(for_play=lambda how: {"recipe": {"r": how}})
+        got, issue = self.answer([("https://example.invalid/a.m3u8", None), ("https://example.invalid/b", "x"),
+                                  ("https://example.invalid/c.m3u8", None)], ext)
+        self.assertEqual([s["url"] for s in got["streams"]],
+                         ["https://example.invalid/a.m3u8", "https://me/s/t/0", "https://example.invalid/c.m3u8"])
+        self.assertEqual(got["streams"][1]["recipe"], {"r": "x"})
+        self.assertEqual(got["linksExpireAt"], 1)
+        issue.assert_called_once()
+        # (Asked to last a match day: 10 hours as the running time, not sent on.)
+        self.assertEqual(issue.call_args[0][0]["runtimeMs"], livetv.LIVE_LINK_HOURS * 3600_000)
+        self.assertNotIn("runtimeMs", got)
+
+    def test_only_extension_streams_while_not_loaded(self):
+        with mock.patch.object(livetv.extensions, "expected", return_value=True):
+            with self.assertRaises(livetv.NotReady):
+                self.answer([("https://example.invalid/b", "x")], None)
+            got, _ = self.answer([("https://example.invalid/a.m3u8", None), ("https://example.invalid/b", "x")], None)
+        self.assertEqual([s["url"] for s in got["streams"]], ["https://example.invalid/a.m3u8"])
+        with mock.patch.object(livetv.extensions, "expected", return_value=False):
+            got, _ = self.answer([("https://example.invalid/b", "x")], None)       # (as ever: none to play)
+        self.assertEqual(got["streams"], [])
+
+    def test_every_extension_stream_failing_is_a_try_again(self):
+        def broken(how):
+            raise RuntimeError("made up")
+        ext = mock.Mock(for_play=broken)
+        with mock.patch.object(livetv.log, "warning"):
+            with self.assertRaises(livetv.Unavailable) as raised:
+                self.answer([("https://example.invalid/b", "x"), ("https://example.invalid/c", "y")], ext)
+            self.assertEqual(raised.exception.reason, "cannot_open")
+            self.assertEqual(str(raised.exception), "This channel can't be opened now. Trying again in a minute.")
+            self.assertNotIsInstance(raised.exception, livetv.NotReady)
+            # (With a plain stream too: that one plays.)
+            got, _ = self.answer([("https://example.invalid/a.m3u8", None), ("https://example.invalid/b", "x")], ext)
+        self.assertEqual([s["url"] for s in got["streams"]], ["https://example.invalid/a.m3u8"])
+
+    def test_an_extension_stream_that_fails_is_left_out(self):
+        def for_play(how):
+            if how == "bad":
+                raise RuntimeError("made up")
+            return None if how == "none" else {"recipe": {"r": how}}
+        ext = mock.Mock(for_play=for_play)
+        with mock.patch.object(livetv.log, "warning") as warning:
+            got, issue = self.answer([("https://example.invalid/a.m3u8", None), ("https://example.invalid/b", "bad"),
+                                      ("https://example.invalid/n", "none"), ("https://example.invalid/c", "x")], ext)
+        self.assertEqual([s["url"] for s in got["streams"]], ["https://example.invalid/a.m3u8", "https://me/s/t/0"])
+        self.assertEqual(got["streams"][1]["recipe"], {"r": "x"})
+        self.assertEqual(warning.call_count, 2)
+
+
+class ExtensionGuardTest(unittest.TestCase):
+    """An extension that's incomplete or fails, or extensions set up but not loaded yet: never a list
+    kept with less in it, and never an error past the one stream or list."""
+
+    TEXT = '#EXTM3U\n#EXTINF:-1 x-how="known",Door\nhttps://example.invalid/d.m3u8\n#EXTINF:-1,Plain\nhttps://example.invalid/p.m3u8\n'
+
+    def setUp(self):
+        livetv._incomplete.clear()
+
+    URL = "https://example.invalid/list.m3u"
+
+    def keep(self, extension, expected=False, had=None, waiting=False):
+        """_read_and_keep with [extension] as the server's, extensions set up or not ([expected]), and
+        the list's kept copy with the extension's items or without ([had]; None: none kept):
+        (raised, saved, failed noted, read)."""
+        kept = {"v": 2, "streams": {}, "how": {"known": {}}} if had else {"c1": ["https://example.invalid/p.m3u8"]}
+        rows = [] if had is None else [{"list_id": livetv._list_id(self.URL), "streams": livetv._pack(kept)}]
+        with mock.patch.object(livetv.extensions, "get", return_value=extension), \
+                mock.patch.object(livetv.extensions, "expected", return_value=expected), \
+                mock.patch.object(livetv.extensions, "waiting", return_value=waiting), \
+                mock.patch.object(livetv.store, "livetv_streams", return_value=rows), \
+                mock.patch.object(livetv, "get_text", return_value=self.TEXT) as read, \
+                mock.patch.object(livetv, "_account_settings", return_value={}), \
+                mock.patch.object(livetv.store, "save_livetv_list") as save, \
+                mock.patch.object(livetv.store, "livetv_list_failed") as failed, \
+                mock.patch.object(livetv, "forget"):
+            try:
+                livetv._read_and_keep("a1", self.URL)
+                raised = None
+            except (ValueError, livetv.NotReady) as e:
+                raised = e
+        return raised, save, failed, read
+
+    def test_incomplete(self):
+        for missing in ("FIELD", "read", "for_play"):
+            livetv._incomplete.clear()
+            ext = mock.Mock(spec=[x for x in ("FIELD", "read", "for_play") if x != missing])
+            if missing != "FIELD":
+                ext.FIELD = "x-how"
+            with mock.patch.object(livetv.extensions, "get", return_value=ext), \
+                    mock.patch.object(livetv.log, "warning") as warning:
+                self.assertIsNone(livetv._extension())
+                self.assertIsNone(livetv._extension())
+            self.assertEqual(warning.call_count, 1, missing)           # (said once)
+        ext = mock.Mock(FIELD=5, read=lambda t: {}, for_play=lambda h: {})
+        with mock.patch.object(livetv.extensions, "get", return_value=ext), mock.patch.object(livetv.log, "warning"):
+            self.assertIsNone(livetv._extension())
+        whole = mock.Mock(FIELD="x-how", read=lambda t: {}, for_play=lambda h: {})
+        with mock.patch.object(livetv.extensions, "get", return_value=whole):
+            self.assertIs(livetv._extension(), whole)
+
+    def test_a_read_that_fails_keeps_the_last_copy(self):
+        def broken(text):
+            raise KeyError("made up")
+        for read in (broken, lambda text: None, lambda text: ["known"]):
+            ext = mock.Mock(FIELD="x-how", read=read, for_play=lambda h: {})
+            with mock.patch.object(livetv.log, "warning") as warning:
+                raised, save, failed, _ = self.keep(ext)
+            self.assertIsInstance(raised, ValueError)
+            save.assert_not_called()
+            failed.assert_called_once()                     # (Settings says it couldn't be read)
+            self.assertEqual(warning.call_count, 1)
+            self.assertNotIn("example.invalid", str(warning.call_args))
+
+    def test_a_good_extension_is_used(self):
+        ext = mock.Mock(FIELD="x-how", read=lambda t: {"known": {"a": 1}}, for_play=lambda h: {})
+        raised, save, failed, _ = self.keep(ext)
+        self.assertIsNone(raised)
+        save.assert_called_once()
+        failed.assert_not_called()
+
+    def test_not_loaded_keeps_a_copy_with_its_items(self):
+        incomplete = mock.Mock(spec=["FIELD"], FIELD="x-how")
+        for ext in (None, incomplete):               # (not loaded, or loaded but incomplete)
+            for had in (True, None):                 # (a copy with its items, or never read)
+                for waiting in (True, False):
+                    with mock.patch.object(livetv.log, "warning"):
+                        raised, save, failed, read = self.keep(ext, expected=True, had=had, waiting=waiting)
+                    self.assertIsInstance(raised, livetv.NotReady)
+                    self.assertIn("starting" if waiting else "log", str(raised))
+                    save.assert_not_called()
+                    failed.assert_not_called()       # (not the list's fault)
+                    read.assert_not_called()
+
+    def test_not_loaded_reads_a_list_without_its_items(self):
+        # (Kept with none of its items: nothing to lose, read as ever.)
+        raised, save, failed, read = self.keep(None, expected=True, had=False)
+        self.assertIsNone(raised)
+        save.assert_called_once()
+
+    def test_not_ready_is_a_503(self):
+        import asyncio
+        from nightcap import api
+        self.assertFalse(issubclass(livetv.NotReady, ValueError))     # (not a 400)
+        import json
+        got = asyncio.run(api.on_unavailable(None, livetv.NotReady("not now")))
+        self.assertEqual(got.status_code, 503)
+        self.assertEqual(got.headers["retry-after"], "60")
+        self.assertEqual(json.loads(got.body), {"error": "not now"})
+        # (Each kind says which it is, for the apps to tell them apart.)
+        for waiting, reason in ((True, "starting"), (False, "not_loaded")):
+            with mock.patch.object(livetv.extensions, "waiting", return_value=waiting):
+                body = json.loads(asyncio.run(api.on_unavailable(None, livetv._not_ready())).body)
+            self.assertEqual(body["reason"], reason)
+
+    def test_settings_changed_while_not_ready_arent_saved(self):
+        url = self.URL
+        kept = {"livetv_urls": [{"url": url}]}
+        with mock.patch.object(livetv.store, "secrets", return_value=kept), \
+                mock.patch.object(livetv.store, "save_secrets") as saved, \
+                mock.patch.object(livetv.store, "livetv_streams", return_value=[]), \
+                mock.patch.object(livetv.extensions, "get", return_value=None), \
+                mock.patch.object(livetv.extensions, "expected", return_value=True), \
+                mock.patch.object(livetv.extensions, "waiting", return_value=True):
+            with self.assertRaises(livetv.NotReady):
+                livetv.set_list_settings("a1", livetv._list_id(url), fields={"kind": "x-kind"})
+            saved.assert_not_called()
+            # (How often it's read, with the mapping as it was: saved, nothing read.)
+            livetv.set_list_settings("a1", livetv._list_id(url), refresh_minutes=livetv.L.refresh_choices_minutes[0])
+            saved.assert_called_once()
+
+    def test_a_read_that_cant_be_kept_keeps_the_last_copy(self):
+        ext = mock.Mock(FIELD="x-how", read=lambda t: {"known": object()}, for_play=lambda h: {})
+        with mock.patch.object(livetv.log, "warning"):
+            raised, save, failed, _ = self.keep(ext)
+        self.assertIsInstance(raised, ValueError)
+        save.assert_not_called()
+
+    def test_no_extensions_set_up_is_as_before(self):
+        # (No repository set: read and kept as ever, whatever was kept; the kept copy isn't even looked at.)
+        for had in (True, False, None):
+            raised, save, failed, read = self.keep(None, expected=False, had=had)
+            self.assertIsNone(raised)
+            save.assert_called_once()
+        with mock.patch.object(livetv.store, "livetv_streams", side_effect=AssertionError("looked at")):
+            with mock.patch.object(livetv.extensions, "expected", return_value=False), \
+                    mock.patch.object(livetv, "get_text", return_value=self.TEXT), \
+                    mock.patch.object(livetv, "_account_settings", return_value={}), \
+                    mock.patch.object(livetv.store, "save_livetv_list"), mock.patch.object(livetv, "forget"):
+                livetv._read_and_keep("a1", self.URL)
+        with mock.patch.object(livetv.extensions.S.extensions, "repo", ""):
+            self.assertFalse(livetv.extensions.expected())
+        with mock.patch.object(livetv.extensions.S.extensions, "repo", "someone/things"):
+            self.assertTrue(livetv.extensions.expected())
+
+    def test_channels_skips_a_never_read_list_while_waiting(self):
+        with mock.patch.object(livetv, "_sweep"), \
+                mock.patch.object(livetv.store, "livetv_lists", return_value=[]), \
+                mock.patch.object(livetv, "_lists", return_value=[{"url": "https://example.invalid/list.m3u"}]), \
+                mock.patch.object(livetv.extensions, "get", return_value=None), \
+                mock.patch.object(livetv.extensions, "expected", return_value=True), \
+                mock.patch.object(livetv.extensions, "waiting", return_value=True), \
+                mock.patch.object(livetv.store, "livetv_streams", return_value=[]), \
+                mock.patch.object(livetv, "get_text") as read, \
+                mock.patch.object(livetv.store, "save_livetv_list") as save:
+            livetv._memory.clear()
+            self.assertEqual(livetv.channels("a1"), [])
+            # (Looked at again within a minute, not kept for the usual while.)
+            self.assertLessEqual(livetv._memory["a1"][2], time.time() + 61)
+            livetv._memory.clear()
+        read.assert_not_called()
+        save.assert_not_called()
+
+
+class FreshBeforePlayTest(unittest.TestCase):
+    """A play first reads a list read again often (its addresses may have expired) that has the channel
+    and is due, waited for a while at most."""
+
+    def setUp(self):
+        livetv._reading.clear()
+
+    def run_it(self, rows, has, entries=None, errors=(), read=None):
+        entries = entries or [{"url": "https://a.invalid/1.m3u", "refresh_minutes": 15},
+                              {"url": "https://a.invalid/2.m3u", "refresh_minutes": 15}]
+        lids = [livetv._list_id(e["url"]) for e in entries]
+        rows = [{"list_id": lids[i], "read_at": at, "error": "down" if i in errors else None} for i, at in rows.items()]
+        done = []
+        with mock.patch.object(livetv, "_lists", return_value=entries), \
+                mock.patch.object(livetv.store, "livetv_lists", return_value=rows), \
+                mock.patch.object(livetv, "_lists_with", return_value={lids[i] for i in has}), \
+                mock.patch.object(livetv, "_read_and_keep", side_effect=read or (lambda a, url, **k: done.append(url))):
+            livetv._fresh_before_play("a1", "c1")
+            for _ in range(50):
+                if not livetv._reading:
+                    break
+                time.sleep(0.01)
+        return [next(i for i, e in enumerate(entries) if e["url"] == u) for u in done]
+
+    def ago(self, minutes):
+        return datetime.fromtimestamp(time.time() - minutes * 60, timezone.utc)
+
+    def test_a_due_list_with_the_channel_is_read_first(self):
+        self.assertEqual(self.run_it({0: self.ago(20), 1: self.ago(20)}, has={0}), [0])
+
+    def test_fresh_lists_are_left(self):
+        self.assertEqual(self.run_it({0: self.ago(5), 1: self.ago(5)}, has={0, 1}), [])
+
+    def test_a_list_read_daily_isnt_waited_for(self):
+        entries = [{"url": "https://a.invalid/1.m3u"}]
+        self.assertEqual(self.run_it({0: self.ago(25 * 60)}, has={0}, entries=entries), [])
+
+    def test_a_list_whose_last_read_failed_isnt_waited_for(self):
+        self.assertEqual(self.run_it({0: self.ago(20), 1: self.ago(20)}, has={0, 1}, errors={0}), [1])
+
+    def test_waited_for_at_most_a_while(self):
+        slow = threading.Event()
+        with mock.patch.object(livetv.L, "read_before_play_seconds", 0.2):
+            started = time.monotonic()
+            self.run_it({0: self.ago(20)}, has={0}, entries=[{"url": "https://a.invalid/1.m3u", "refresh_minutes": 15}],
+                        read=lambda *a, **k: slow.wait(2))
+            took = time.monotonic() - started
+        slow.set()
+        self.assertLess(took, 1.5)
+
+    def test_a_read_that_fails_plays_the_last_copy(self):
+        def fail(*a, **k):
+            raise ValueError("down")
+        self.run_it({0: self.ago(20)}, has={0}, entries=[{"url": "https://a.invalid/1.m3u", "refresh_minutes": 15}], read=fail)
+        self.assertEqual(livetv._reading, {})
+
+    def test_a_read_going_on_is_waited_for_not_done_twice(self):
+        entry = {"url": "https://a.invalid/1.m3u", "refresh_minutes": 15}
+        lid = livetv._list_id(entry["url"])
+        self.assertTrue(livetv._start_reading(lid))
+        threading.Timer(0.2, livetv._done_reading, [lid]).start()
+        started = time.monotonic()
+        self.assertEqual(self.run_it({0: self.ago(20)}, has={0}, entries=[entry]), [])
+        self.assertGreaterEqual(time.monotonic() - started, 0.15)
+
+
+class PlayAfterListChangedTest(unittest.TestCase):
+    """Channels kept in memory older than the lists: the play looks once more at the lists as they are."""
+
+    def test_memory_older_than_the_lists(self):
+        ch = {"id": "c1", "name": "DW News"}
+        streams = iter([[], [("https://example.invalid/dw.m3u8", None)]])
+        with mock.patch.object(livetv, "_fresh_before_play"), \
+                mock.patch.object(livetv, "_channel", return_value=ch) as channel, \
+                mock.patch.object(livetv, "_streams", side_effect=lambda *a: next(streams)), \
+                mock.patch.object(livetv, "forget") as forget, \
+                mock.patch.object(livetv, "state", return_value=None), \
+                mock.patch.object(livetv, "_card", return_value={"id": "c1"}), \
+                mock.patch.object(livetv, "me", return_value="p1"), \
+                mock.patch.object(livetv.store, "livetv_favourites", return_value=set()):
+            got = livetv.play("a1", "c1", "d1", "https://me")
+        forget.assert_called_once_with("a1")
+        self.assertEqual(channel.call_count, 3)      # (once to refuse one not on, once after the lists, once more)
+        self.assertEqual([s["url"] for s in got["streams"]], ["https://example.invalid/dw.m3u8"])
+
+    def test_a_preview_doesnt_read_first(self):
+        with mock.patch.object(livetv, "_fresh_before_play") as fresh, \
+                mock.patch.object(livetv, "_channel", return_value={"id": "c1", "name": "x"}), \
+                mock.patch.object(livetv, "_streams", return_value=[("https://example.invalid/x.m3u8", None)]), \
+                mock.patch.object(livetv, "state", return_value=None), \
+                mock.patch.object(livetv, "_card", return_value={"id": "c1"}), \
+                mock.patch.object(livetv, "me", return_value="p1"), \
+                mock.patch.object(livetv.store, "livetv_favourites", return_value=set()):
+            livetv.play("a1", "c1", "d1", "https://me", fresh=False)
+            fresh.assert_not_called()
+            livetv.play("a1", "c1", "d1", "https://me")
+            fresh.assert_called_once()
+
+    def test_gone_after_the_lists_changed(self):
+        with mock.patch.object(livetv, "_fresh_before_play"), \
+                mock.patch.object(livetv, "_channel", side_effect=[{"id": "c1", "name": "x"}, {"id": "c1", "name": "x"}, NotFound("No such channel")]), \
+                mock.patch.object(livetv, "_streams", return_value=[]), \
+                mock.patch.object(livetv, "forget"):
+            with self.assertRaises(NotFound):
+                livetv.play("a1", "c1", "d1", "https://me")
+
+
+class MemoryDueTest(unittest.TestCase):
+    """The household's channels in memory are looked at again once one of its lists is due."""
+
+    def setUp(self):
+        livetv._memory.clear()
+
+    def test_due_list_looked_at_again(self):
+        entry = {"url": "https://a.invalid/1.m3u", "refresh_minutes": 15}
+        lid = livetv._list_id(entry["url"])
+        at = datetime.fromtimestamp(time.time() - 14 * 60, timezone.utc)
+        row = {"list_id": lid, "read_at": at, "cards": livetv._pack([])}
+        with mock.patch.object(livetv, "_lists", return_value=[entry]), \
+                mock.patch.object(livetv.store, "livetv_lists", return_value=[row]) as lists, \
+                mock.patch.object(livetv, "_read_later") as later:
+            livetv.channels("a1")
+            livetv.channels("a1")
+            self.assertEqual(lists.call_count, 1)           # (kept: not due yet)
+            future = time.time() + 2 * 60
+            with mock.patch.object(livetv.time, "time", return_value=future):
+                livetv.channels("a1")
+            self.assertEqual(lists.call_count, 2)
+            later.assert_called_once()
+        livetv._memory.clear()
+
+
+class OwnItemsApartTest(unittest.TestCase):
+    """An item with a row or times of its own isn't merged with a plain channel of the same name."""
+
+    def test_plain_channels_keep_their_ids(self):
+        import hashlib
+        ch = livetv.merge(livetv.parse("#EXTM3U\n#EXTINF:-1 tvg-country=\"IN\" x-status=\"24/7\",DD News\nhttps://a.invalid/d.m3u8\n"))[0]
+        self.assertEqual(ch["id"], hashlib.sha256("ddnews|IN".encode()).hexdigest()[:12])
+
+    def test_an_items_id_stays_as_its_times_change(self):
+        a = livetv.merge(livetv.parse("#EXTM3U\n#EXTINF:-1 x-row=\"Cricket\",A vs B\nhttps://a.invalid/m.m3u8\n"))[0]
+        b = livetv.merge(livetv.parse("#EXTM3U\n#EXTINF:-1 x-row=\"Cricket\" x-status=\"live\" x-end=\"99999999999\",A vs B\nhttps://a.invalid/m.m3u8\n"))[0]
+        self.assertEqual(a["id"], b["id"])
+
+    def test_match_and_channel_of_one_name(self):
+        text = ("#EXTM3U\n#EXTINF:-1 tvg-country=\"IN\",Star Sports 1\nhttps://a.invalid/plain.m3u8\n"
+                "#EXTINF:-1 tvg-country=\"IN\" x-row=\"Cricket\" x-end=\"1000\",Star Sports 1\nhttps://a.invalid/match.m3u8\n")
+        chs = livetv.merge(livetv.parse(text))
+        self.assertEqual(len(chs), 2)
+        plain = next(c for c in chs if not c.get("row"))
+        self.assertIsNone(livetv.state(plain))
+        self.assertEqual(plain["streams"], ["https://a.invalid/plain.m3u8"])
+        match = next(c for c in chs if c.get("row"))
+        self.assertEqual(livetv.state(match), livetv.ENDED)
+
+    def test_across_lists(self):
+        a = livetv.merge(livetv.parse("#EXTM3U\n#EXTINF:-1 tvg-country=\"IN\",Star Sports 1\nhttps://a.invalid/p.m3u8\n"))
+        b = livetv.merge(livetv.parse("#EXTM3U\n#EXTINF:-1 tvg-country=\"IN\" x-row=\"Cricket\" x-end=\"1000\",Star Sports 1\nhttps://a.invalid/m.m3u8\n"))
+        every = livetv._combine([a, b])
+        self.assertEqual(len(every), 2)
+        self.assertEqual(sum(livetv.state(c) == livetv.ENDED for c in every), 1)
 
 
 if __name__ == "__main__":

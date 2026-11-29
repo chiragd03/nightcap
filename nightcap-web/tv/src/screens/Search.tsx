@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { openParty } from '../party/open'
 import * as api from '../api'
 import { focus as focusEl } from '../focus'
 import { useIsFront, useKeys, useNav } from '../nav'
@@ -263,6 +264,7 @@ export default function Search() {
   })
 
   const pickRail = (entry: Entry) => {
+    if (entry === 'party') { setRail(false); return openParty(nav) }
     setRail(false)
     if (entry === 'search') return setTimeout(() => focusEl(box.current), 0)
     const page = homePage(entry)

@@ -42,6 +42,8 @@ data class Header(
     val overview: String,
     val backdrop: String?,
     val trailer: String?,
+    /** The title's poster (the watch party's room shows it). */
+    val poster: String? = null,
     /** Series: whether "+N new episodes" shows for it. */
     val notify: Boolean = true,
     /** Your rating: -1 not for me, 1 like, 2 love; null if not rated. */
@@ -115,7 +117,7 @@ object Pages {
             header = Header(
                 id = h.getString("id"), type = h.getString("type"), name = h.optString("name"),
                 facts = h.optString("facts"), rating = h.str("rating"), overview = h.optString("overview"),
-                backdrop = h.str("backdrop"), trailer = h.str("trailer"), notify = h.optBoolean("notify", true),
+                backdrop = h.str("backdrop"), trailer = h.str("trailer"), poster = h.str("poster"), notify = h.optBoolean("notify", true),
                 myRating = if (h.has("myRating") && !h.isNull("myRating")) h.getInt("myRating") else null,
                 inList = h.optBoolean("inList"),
             ),

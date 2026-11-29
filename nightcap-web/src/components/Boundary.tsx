@@ -1,6 +1,7 @@
 import { Component, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { isChunkError, playing, reloadForChunks } from '../appUpdate'
+import { partyActive } from '../party/lite'
 import Problem from './Problem'
 
 type Props = { path: string; children: ReactNode }
@@ -33,17 +34,19 @@ class Catch extends Component<Props, State> {
 
   /** The connection back: the screen's code can be fetched now (a reload, as a failed fetch is kept). */
   online = () => {
-    if (isChunkError(this.state.error) && !playing()) location.reload()
+    if (isChunkError(this.state.error) && !playing() && !partyActive()) location.reload()
   }
 
   render() {
     const { error } = this.state
     if (error === undefined) return this.props.children
+    // (In a watch party nothing reloads by itself: a reload is the viewer's, when it suits the party.)
+    if (isChunkError(error) && partyActive()) return <Problem words="Nightcap was updated. Reload to keep watching together." retry={() => location.reload()} back />
     // (A screen's code that couldn't be fetched: tried again by itself, the connection back, the tab
     // shown again, or every 15 s while in view: the server may be starting.)
     return isChunkError(error)
       ? <Problem words={navigator.onLine ? 'Something went wrong. Try again in a moment.' : "Couldn't reach the server. Try again."}
-          retry={() => { if (!playing()) location.reload() }} back autoRetry retryEvery={15_000} />
+          retry={() => { if (!playing() && !partyActive()) location.reload() }} back autoRetry retryEvery={15_000} />
       : <Problem words="Something went wrong. Try again in a moment." retry={() => location.reload()} back />
   }
 }

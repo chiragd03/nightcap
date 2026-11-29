@@ -4,11 +4,11 @@ Every function takes the profile (or account) it's for; nothing assumes there is
 """
 
 import json
+import logging
 import os
 import re
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -20,10 +20,10 @@ from psycopg_pool import ConnectionPool
 
 from .config import S
 
+log = logging.getLogger(__name__)
+
 _pool = None
 _pool_lock = threading.Lock()
-# setup_lock's first key (schema.py's lock is 7171001).
-SETUP_LOCK = 7171002
 
 
 def conninfo():
@@ -57,22 +57,6 @@ def q(sql, params=(), one=False):
         cur = c.execute(sql, params)
         rows = cur.fetchall() if cur.description else []
     return (rows[0] if rows else None) if one else rows
-
-
-@contextmanager
-def setup_lock(account, wait=True):
-    """Held while the household's AIOStreams setup is made or changed, so plays at once on several
-    copies of the server make one setup, not one each, and a change of sources isn't lost to it.
-    Gives its connection (read and save on it: one connection a setup), or None when [wait] is False
-    and another holds it. (A transaction's lock: it works through a connection pooler.)"""
-    with pool().connection() as c, c.transaction():
-        if wait:
-            c.execute("SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (SETUP_LOCK, str(account)))
-        elif not c.execute("SELECT pg_try_advisory_xact_lock(%s, hashtext(%s)) AS got",
-                           (SETUP_LOCK, str(account))).fetchone()["got"]:
-            yield None
-            return
-        yield c
 
 
 def configured():
@@ -112,33 +96,74 @@ def add_device(account_id, key_hash, name, kind, install_hash=None, label=None):
     """Adds a device; one that joined this household before (same [install_hash] and kind) gets
     its entry back with the new key instead. [label]: the name its invite gave it, over its own (and
     over one it was given before; without one, an entry it gets back keeps the name it has).
-    Returns (its id, the key hash it had before or None)."""
+    Returns (its id, the key hashes that stop working: its old one, and a long-unused browser's
+    removed to make room, see _free_slot; that browser's name, or None)."""
     with pool().connection() as c:
         return _add_device(c, account_id, key_hash, name, kind, install_hash, label)
 
 
-def _add_device(c, account_id, key_hash, name, kind, install_hash, label):
+def _add_device(c, account_id, key_hash, name, kind, install_hash, label, make_room=False):
     one = lambda sql, params: c.execute(sql, params).fetchone()
+    # (Only by the id the device keeps: never by its name, which whoever joins chooses, so no one can
+    # take over another's entry by naming themselves after it.)
     if install_hash:
         old = one("""SELECT id, key_hash FROM devices WHERE account_id = %s AND install_hash = %s AND kind = %s
                      ORDER BY joined_at LIMIT 1""", (account_id, install_hash, kind))
-        # (Entries from before devices sent an id: the oldest one with this name is taken as its
-        # own, once; from then on it has the id.)
-        old = old or one("""SELECT id, key_hash FROM devices WHERE account_id = %s AND install_hash IS NULL
-                            AND kind = %s AND name IS NOT DISTINCT FROM %s ORDER BY joined_at LIMIT 1""",
-                         (account_id, kind, name))
         if old:
             c.execute("""UPDATE devices SET key_hash = %s, name = coalesce(%s, name, %s), install_hash = %s,
                                 last_used_at = now() WHERE id = %s""", (key_hash, label, name, install_hash, old["id"]))
-            return old["id"], old["key_hash"]
+            return old["id"], [old["key_hash"]], None
     # (One at a time per household, so two joining at once can't both slip under the limit.)
     c.execute("SELECT id FROM accounts WHERE id = %s FOR UPDATE", (account_id,))
     most = S.household.max_devices
-    if one("SELECT count(*) AS n FROM devices WHERE account_id = %s", (account_id,))["n"] >= most:
-        raise TooManyDevices(most)
+    gone, made_room = [], None
+    count = lambda: one("SELECT count(*) AS n FROM devices WHERE account_id = %s", (account_id,))["n"]
+    if count() >= most:
+        # (Only for a device with an invite: joining by picking the household, on a server that allows it,
+        # never removes anyone's.)
+        freed = _free_slot(c, account_id) if make_room else None
+        if freed:
+            gone.append(freed["key_hash"])
+            made_room = freed["name"] or "A browser"
+        # (Or another removal just made room: counted again.)
+        elif count() >= most:
+            raise TooManyDevices(most)
     row = one("""INSERT INTO devices (account_id, key_hash, name, kind, last_used_at, install_hash)
                  VALUES (%s, %s, %s, %s, now(), %s) RETURNING id""", (account_id, key_hash, label or name, kind, install_hash))
-    return row["id"], None
+    return row["id"], gone, made_room
+
+
+# Unused this long, a browser may make room for a device joining a full household.
+FREE_BROWSER_AFTER_DAYS = S.household.free_browser_after_days
+
+# A device with an open invite of its own (a code to join again as itself) is never removed for being unused.
+_NO_OWN_INVITE = """NOT EXISTS (SELECT 1 FROM invites i WHERE i.for_device = d.id AND i.used_at IS NULL
+                                AND i.expires_at > now())"""
+
+
+def _free_slot(c, account_id):
+    """A household at its most devices, one joining: its longest-unused browser not used for
+    FREE_BROWSER_AFTER_DAYS is removed to make room (never a TV: one switched off for months keeps its
+    place). {"key_hash", "name"} of it, or None when there's none."""
+    row = c.execute(f"""DELETE FROM devices WHERE id = (
+                           SELECT d.id FROM devices d WHERE d.account_id = %s AND d.kind = 'browser'
+                             AND coalesce(d.last_used_at, d.joined_at) < now() - make_interval(days => %s)
+                             AND {_NO_OWN_INVITE}
+                           ORDER BY coalesce(d.last_used_at, d.joined_at) LIMIT 1)
+                        RETURNING key_hash, name""", (account_id, FREE_BROWSER_AFTER_DAYS)).fetchone()
+    if row:
+        log.info("A household's longest-unused browser (%s) was removed to make room", row["name"] or "unnamed")
+    return row
+
+
+def remove_unused_devices(account_id, days, keep):
+    """Removes the household's devices (TVs and browsers) not used for [days], but never [keep] (the one
+    asking) or one with an open invite of its own. [(name, key hash)] of those removed."""
+    rows = q(f"""DELETE FROM devices d WHERE d.account_id = %s AND d.id <> %s
+                   AND coalesce(d.last_used_at, d.joined_at) < now() - make_interval(days => %s)
+                   AND {_NO_OWN_INVITE}
+                 RETURNING d.name, d.key_hash""", (account_id, keep, days))
+    return [(r["name"], r["key_hash"]) for r in rows]
 
 
 class TooManyDevices(Exception):
@@ -151,8 +176,9 @@ class OtherKind(Exception):
 
 def join_with_invite(code_hash, key_hash, name, kind, install_hash=None):
     """A device joins with an invite, which is used up in the same go: two devices with the same code
-    at once, and only one gets in. Returns ({"id", "name"} of the household, the key hash its entry had
-    before or None), or None if no open invite has this code. An invite for one device (for_device)
+    at once, and only one gets in. Returns ({"id", "name"} of the household, the key hashes that stop
+    working and the name of a browser removed to make room: see add_device), or None if no open invite
+    has this code. An invite for one device (for_device)
     gives that device the new key, its name and all kept, instead of adding one; used on another kind
     of device, it raises OtherKind (and isn't used up)."""
     with pool().connection() as c:
@@ -170,11 +196,12 @@ def join_with_invite(code_hash, key_hash, name, kind, install_hash=None):
                 raise OtherKind(own["kind"])
             c.execute("""UPDATE devices SET key_hash = %s, install_hash = coalesce(%s, install_hash), last_used_at = now()
                          WHERE id = %s""", (key_hash, install_hash, own["id"]))
-            device, old = own["id"], own["key_hash"]
+            device, old, made_room = own["id"], [own["key_hash"]], None
         else:
-            device, old = _add_device(c, invite["account_id"], key_hash, name, kind, install_hash, invite["label"])
+            device, old, made_room = _add_device(c, invite["account_id"], key_hash, name, kind, install_hash,
+                                                 invite["label"], make_room=True)
         c.execute("UPDATE invites SET used_by = %s WHERE id = %s", (device, invite["id"]))
-        return c.execute("SELECT id, name FROM accounts WHERE id = %s", (invite["account_id"],)).fetchone(), old
+        return c.execute("SELECT id, name FROM accounts WHERE id = %s", (invite["account_id"],)).fetchone(), old, made_room
 
 
 def device_by_key(key_hash):
@@ -427,35 +454,30 @@ def profile_settings(profile):
 
 
 def secrets(account, conn=None):
-    """{"aiostreams_url", "subtitle_urls": [...], "stream_urls": [...], "ai_api_key", "ai_provider",
-    "ai_model", "ai_base_url", "ai_price": [input, output] | None, "debrid_keys": {service: key},
-    "aiostreams_setup": {...} | None}, decrypted; read on [conn] when given. The AI's are read together:
+    """{"subtitle_urls": [...], "stream_urls": [...], "ai_api_key", "ai_provider", "ai_model",
+    "ai_base_url", "ai_price": [input, output] | None, "livetv_urls": [...]}, decrypted; read on [conn] when given. The AI's are read together:
     the key, whose it is (ai.PROVIDERS), the model, the address ("other" only) and the household's own
     price (US dollars per million tokens; [0, 0] for a free one)."""
     key = os.environ["SECRETS_KEY"]
     read = (lambda sql, params, one: conn.execute(sql, params).fetchone()) if conn else q
-    row = read("""SELECT pgp_sym_decrypt(aiostreams_url, %(k)s) AS aio, pgp_sym_decrypt(subtitle_urls, %(k)s) AS subs,
+    row = read("""SELECT pgp_sym_decrypt(subtitle_urls, %(k)s) AS subs,
                       pgp_sym_decrypt(stream_urls, %(k)s) AS streams,
                       pgp_sym_decrypt(ai_api_key, %(k)s) AS ai, ai_provider,
                       pgp_sym_decrypt(ai_model, %(k)s) AS ai_model, pgp_sym_decrypt(ai_base_url, %(k)s) AS ai_base_url,
                       pgp_sym_decrypt(ai_price, %(k)s) AS ai_price,
-                      pgp_sym_decrypt(debrid_keys, %(k)s) AS debrid, pgp_sym_decrypt(aiostreams_setup, %(k)s) AS setup,
                       pgp_sym_decrypt(livetv_urls, %(k)s) AS livetv
                FROM account_secrets WHERE account_id = %(a)s""", {"k": key, "a": account}, one=True) or {}
-    return {"aiostreams_url": row.get("aio"), "subtitle_urls": json.loads(row.get("subs") or "[]"),
+    return {"subtitle_urls": json.loads(row.get("subs") or "[]"),
             "stream_urls": json.loads(row.get("streams") or "[]"),
             "ai_api_key": row.get("ai"), "ai_provider": row.get("ai_provider"),
             "ai_model": row.get("ai_model"), "ai_base_url": row.get("ai_base_url"),
             "ai_price": json.loads(row["ai_price"]) if row.get("ai_price") else None,
-            "debrid_keys": json.loads(row.get("debrid") or "{}"),
-            "aiostreams_setup": json.loads(row["setup"]) if row.get("setup") else None,
             # Live TV's channel lists: [{"url", "name"}].
             "livetv_urls": json.loads(row.get("livetv") or "[]")}
 
 
 # How each of the secrets is saved (encrypted, except whose AI key it is), from secrets()' form.
 _SECRET_COLUMNS = {
-    "aiostreams_url": lambda s: s["aiostreams_url"],
     "subtitle_urls": lambda s: json.dumps(s["subtitle_urls"]),
     "stream_urls": lambda s: json.dumps(s["stream_urls"]),
     "ai_api_key": lambda s: s["ai_api_key"],
@@ -464,9 +486,6 @@ _SECRET_COLUMNS = {
     "ai_model": lambda s: s.get("ai_model") if s["ai_api_key"] else None,
     "ai_base_url": lambda s: s.get("ai_base_url") if s["ai_api_key"] else None,
     "ai_price": lambda s: json.dumps(s["ai_price"]) if s["ai_api_key"] and s.get("ai_price") is not None else None,
-    # (None when there are none.)
-    "debrid_keys": lambda s: json.dumps(s.get("debrid_keys") or {}) if s.get("debrid_keys") else None,
-    "aiostreams_setup": lambda s: json.dumps(s["aiostreams_setup"]) if s.get("aiostreams_setup") else None,
     "livetv_urls": lambda s: json.dumps(s["livetv_urls"]) if s.get("livetv_urls") else None,
 }
 
@@ -1247,6 +1266,26 @@ def play_link_row(token_hash, account=None):
     return (r["links"], str(r["account_id"])) if r else None
 
 
+def change_play_links(token_hash, account_id, device_id, change):
+    """[change](links JSON) -> new links JSON, on one of [device_id]'s tokens that hasn't expired, held for
+    the change (two asks at once on one token can't hand out the same number for two files): (the new
+    links JSON, when they expire in ms), or None when there's no such token."""
+    with pool().connection() as c, c.transaction():
+        r = c.execute("""SELECT pgp_sym_decrypt(links, %(k)s) AS links, (extract(epoch FROM expires_at) * 1000)::bigint AS expires
+                         FROM play_links WHERE token_hash = %(t)s AND account_id = %(a)s::uuid AND device_id = %(d)s::uuid
+                           AND expires_at > now() FOR UPDATE""",
+                      {"t": token_hash, "a": account_id, "d": device_id, "k": os.environ["SECRETS_KEY"]}).fetchone()
+        if r is None:
+            return None
+        new = change(r["links"])
+        if new is None:
+            return None
+        c.execute("""UPDATE play_links SET links = pgp_sym_encrypt(%(l)s, %(k)s)
+                     WHERE token_hash = %(t)s AND account_id = %(a)s::uuid AND device_id = %(d)s::uuid""",
+                  {"t": token_hash, "a": account_id, "d": device_id, "l": new, "k": os.environ["SECRETS_KEY"]})
+        return new, r["expires"]
+
+
 def renewable_play_links(token_hash, account_id, device_id, seconds):
     """The upstream links (JSON) of one of [device_id]'s tokens, expired or not, up to [seconds] after
     it expired; None otherwise. They're only read here to be kept again under a new token."""
@@ -1354,3 +1393,26 @@ def livetv_failures(account, device, times, days):
     [{"channel", "times", "last_failed"}]"""
     return q("""SELECT channel, times, last_failed FROM livetv_failures WHERE account_id = %s AND device_id = %s
                 AND times >= %s AND last_failed > now() - make_interval(days => %s)""", (account, device, times, days))
+
+
+# ---------- Watch parties ----------
+
+def save_party_relay(url, relay_id, key_id, secret, name):
+    """Saves this server's party relay (the owner's page), its secret encrypted with this server's SECRETS_KEY
+    (KeyError without one)."""
+    q("""INSERT INTO party_relay (url, relay_id, key_id, secret, name) VALUES (%s, %s, %s, pgp_sym_encrypt(%s, %s), %s)
+         ON CONFLICT (one) DO UPDATE SET url = EXCLUDED.url, relay_id = EXCLUDED.relay_id, key_id = EXCLUDED.key_id,
+             secret = EXCLUDED.secret, name = EXCLUDED.name, updated_at = now()""",
+      (url, relay_id, key_id, secret, os.environ["SECRETS_KEY"], name))
+
+
+def delete_party_relay():
+    """No party relay for this server: its TVs start no parties."""
+    q("DELETE FROM party_relay")
+
+
+def party_relay():
+    """This server's party relay as the owner saved it ({"url", "relay_id", "key_id", "secret", "name"},
+    the secret decrypted), or None when there's no row."""
+    return q("""SELECT url, relay_id, key_id, pgp_sym_decrypt(secret, %s) AS secret, name FROM party_relay""",
+             (os.environ["SECRETS_KEY"],), one=True)

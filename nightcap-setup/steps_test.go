@@ -22,7 +22,7 @@ func TestStepsEveryTarget(t *testing.T) {
 	}{
 		{"docker setup", &deployer{here: true, b: bundle{plan: home}}, "Checking Docker / Writing the files / Getting the images / Starting the database / Starting Nightcap / Checking it answers"},
 		{"docker update", &deployer{here: true, update: "Home"}, "Getting the newest images / Restarting Nightcap / Checking it answers"},
-		{"kubernetes setup", &deployer{here: true, kube: true, b: bundle{plan: home}}, "Checking the cluster / Writing the files / Sending it to the cluster / Starting the database / Starting AIOStreams / Starting Nightcap / Checking it answers"},
+		{"kubernetes setup", &deployer{here: true, kube: true, b: bundle{plan: home}}, "Checking the cluster / Writing the files / Sending it to the cluster / Starting the database / Starting Nightcap / Checking it answers"},
 		{"kubernetes update", &deployer{here: true, kube: true, update: "Home"}, "Getting the newest version / Starting Nightcap / Checking it answers"},
 		{"files", &deployer{b: bundle{plan: home}}, "Writing the files"},
 		{"cloud update", &deployer{here: true, cloud: true, update: "Home"}, "Getting the newest version / Starting it / Checking it answers"},

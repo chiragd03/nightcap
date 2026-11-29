@@ -306,6 +306,7 @@ class LiveBrowseActivity : TvActivity() {
         io.execute {
             val ok = Live.favourite(ch.id, on)
             handler.post {
+                if (isDestroyed) return@post
                 if (ok && channels.getOrNull(at)?.id == ch.id) {
                     channels[at] = ch.copy(favourite = on)
                     adapter.notifyItemChanged(at)

@@ -130,7 +130,7 @@ func km(lat1, lon1, lat2, lon2 float64) float64 {
 }
 
 // costWords is what a Google Cloud server costs a month, roughly: one household's use is free;
-// what's sent to it (posters, the stream finder) costs most, more in some parts of the world.
+// what's sent to it (posters) costs most, more in some parts of the world.
 func costWords(regionID string) string {
 	r, _ := regionByID(regionID)
 	p, known := here()

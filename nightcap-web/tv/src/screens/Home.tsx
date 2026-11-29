@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { openParty } from '../party/open'
 import * as api from '../api'
 import * as feed from '../feed'
 import type { Item, Row } from '../feed'
@@ -215,7 +216,10 @@ export default function Home() {
       // (As any background update: never pulling focus.)
       if (feed.parse(json)?.stale) feed.refresh(p).then(j => {
         setupRetryMs.current = SETUP_RETRY_FIRST_MS
-        deliver(j, gen)
+        // (Asked for a change made elsewhere (an episode finished, a title watched): shown as it comes, the
+        // viewer's row too, focus kept where it is now. A Home that's just newer is shown without moving
+        // what they're on.)
+        deliver(j, gen, feed.focusFor(pin, pinOf()))
       }, () => {
         // A first Home still being set up: asked again, less often each time, not left "Setting up…"
         // for good.
@@ -278,6 +282,12 @@ export default function Home() {
     showAnew()
   }
 
+  // A change saved while Home is in front (the player's last save lands just after Back, a finished
+  // episode's): caught up at once, as on coming back (as the title page does).
+  useEffect(() => (front ? api.whenChanged(() => {
+    if (api.changedAt > seenChange.current && changesSaving.current === 0) refresh(pinOf() ?? feed.NO_PIN)
+  }) : undefined), [front])
+
   useOnFront(() => {
     if (profiles.shouldAsk()) { askWhoIsWatching(nav.push); return }
     // The side panel's Home (or Shows, or Movies) from another screen: the panel closes, focus on the
@@ -291,7 +301,7 @@ export default function Home() {
     }
     if (shownFor.current !== profiles.currentId()) return showAnew()
     if (pending.current) applyFull(pending.current, pinOf())
-    if (api.changedAt > seenChange.current) refresh(pinOf())
+    if (api.changedAt > seenChange.current) refresh(pinOf() ?? feed.NO_PIN)
     else if (Date.now() - lastFetch.current > REFETCH_AFTER_MS) refresh()
     // Still nothing to show, or a first Home still setting up: asked again now (not right after a
     // fetch: the first start's own).
@@ -560,6 +570,7 @@ export default function Home() {
   })
 
   const pickRail = (entry: Entry) => {
+    if (entry === 'party') { setRail(false); return openParty(nav) }
     if (entry === 'home' || entry === 'shows' || entry === 'movies') return showPage(entry === 'shows' ? 'tv' : entry === 'movies' ? 'movie' : null)
     if (entry === 'profile') return nav.push(<Profiles fromMenu />)
     nav.push(entry === 'search' ? <Search /> : entry === 'live' ? <LiveTv /> : <Settings />)

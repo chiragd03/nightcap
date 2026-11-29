@@ -106,7 +106,7 @@ func checkSecretsKey(dbURL, key string) secretsChecked {
 		"SELECT %s FROM account_secrets WHERE %s IS NOT NULL LIMIT 1",
 		"SELECT %s FROM play_links WHERE %s IS NOT NULL LIMIT 1",
 	} {
-		cols := []string{"aiostreams_url", "subtitle_urls", "stream_urls", "ai_api_key", "debrid_keys", "aiostreams_setup", "livetv_urls"}
+		cols := []string{"subtitle_urls", "stream_urls", "ai_api_key", "livetv_urls"}
 		if strings.Contains(q, "play_links") {
 			cols = []string{"links"}
 		}

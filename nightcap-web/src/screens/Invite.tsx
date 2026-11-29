@@ -1,6 +1,6 @@
 import { useState, type CSSProperties, type FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { device, join, profile } from '../api'
+import { device, join, reloadAt } from '../api'
 import './Profiles.css' // the Who's watching look
 import './Setup.css'
 import { useLimitsReady } from '../limits'
@@ -8,7 +8,7 @@ import WithLimits from '../components/WithLimits'
 import { ApiError, errorWords, isOffline } from '../errors'
 
 // An invite link (/join#{code}), made by the server's owner: this browser joins that household
-// with the code, then asks who's watching. A browser already in a household switches to this one.
+// with the code, then asks who's watching. A browser in a household already keeps it, and switches to this one.
 // The code is after # so it never reaches the server's logs; it joins one device, once, within 24 hours. A link without
 // it (a short link drops what's after #, say) asks for the code instead, in the same big box.
 
@@ -30,9 +30,8 @@ function InviteScreen() {
     setBusy(true)
     setError(undefined)
     try {
-      profile.forget()
       await join({ code: shown })
-      navigate('/profiles', { replace: true })
+      reloadAt('/profiles')
     } catch (e) {
       // (Too many tries, or no connection: said as such; anything else is the invite.)
       setError(isOffline(e) || (e instanceof ApiError && (e.status === 429 || e.status >= 500)) ? errorWords(e)
@@ -49,7 +48,7 @@ function InviteScreen() {
         <h1>You're invited</h1>
         <p className="setup-lead">
           This joins a household on Nightcap: its profiles, what they watch, and what's on its TVs.
-          {already && ' This browser is in a household already; joining this one switches it.'}
+          {already && ' This browser is in a household already: it stays, and you can switch between them.'}
         </p>
         <form className="invite-form" onSubmit={go}>
           {!fromLink && <p className="setup-lead invite-ask">Type the invite code you were given.</p>}

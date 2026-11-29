@@ -37,9 +37,7 @@ export default function PlayOnTv({ what, name, onClose }: Props) {
   useEffect(() => {
     setUnreached(undefined)
     api.devices().then(list => {
-      // Each TV once: an older entry left from before it joined again isn't offered.
-      const old = api.leftovers(list)
-      const found = list.filter(d => api.deviceKind(d) === 'tv' && !old.has(d.id))
+      const found = list.filter(d => api.deviceKind(d) === 'tv')
       setTvs(found)
       if (found.length === 1) send(found[0])
     }, setUnreached)

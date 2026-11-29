@@ -238,6 +238,14 @@ func (sc *serverScreen) act(what string) tea.Cmd {
 					kubectl(ctx, s.Context, "wait", "-n", s.Namespace, "--for=delete", "pod", "-l", sel, "--timeout=60s")
 					cancel()
 				}
+			} else if what == "start" {
+				// The server's own services first; then its plugins and relay, whose failing is
+				// theirs, not the server's.
+				if _, err = composeLong(dir, append(args, composeServices(dir)...)...); err == nil {
+					if _, extra := composeLong(dir, args...); extra != nil {
+						err = fmt.Errorf("it started, but not all its plugins or its watch party relay: %v", extra)
+					}
+				}
 			} else {
 				_, err = composeLong(dir, args...)
 			}
@@ -540,7 +548,7 @@ func (sc serverScreen) statusView(width int) string {
 		case p.health == "starting":
 			mark = accent.Render("●")
 		}
-		name := map[string]string{"db": "Database", "aiostreams": "Stream finder", "server": "Nightcap"}[p.name]
+		name := map[string]string{"db": "Database", "server": "Nightcap"}[p.name]
 		if name == "" {
 			name = p.name
 		}
@@ -578,16 +586,6 @@ func (sc serverScreen) statusView(width int) string {
 		row(accent.Render("↑"), "Version", accent.Render("a newer one is out: Update"))
 	case st.newer == "no":
 		row(good.Render("✓"), "Version", plain.Render("up to date"))
-	}
-	if o := st.owner; o != nil && o.hasAIO {
-		switch {
-		case o.aioVersion == "":
-			row(muted.Render("○"), "Stream finder", muted.Render("not answering yet"))
-		case o.aioOK:
-			row(good.Render("✓"), "Stream finder", plain.Render("v"+o.aioVersion)+muted.Render(" · the tested one"))
-		default:
-			row(accent.Render("⚠"), "Stream finder", accent.Render("v"+o.aioVersion+" · not the tested v"+o.aioTested))
-		}
 	}
 	// What it costs (Google Cloud) or uses (at home).
 	switch {

@@ -1,0 +1,67 @@
+/* A live channel's watch party over its player, after the TV's: the strip where the channel row would be
+   (above the bar), the notes and the panel as the film's, the host's code card, and the screens over the
+   channel (joining, Can't play here, offline). */
+
+.pf-strip.pl-strip { top: auto; bottom: 96px; }
+.pl-strip .pf-more { margin-left: 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.pl-sticky { padding-left: 14px; animation: none; opacity: 1; }
+
+.pl-center {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 38%, hsl(var(--hue) 55% 32% / 0.55), transparent 62%), #080b12;
+  color: var(--text);
+  text-align: center;
+}
+.pl-logo {
+  display: grid;
+  place-items: center;
+  width: 112px;
+  height: 112px;
+  border-radius: 24px;
+  background: hsl(var(--hue) 45% 22%);
+  box-shadow: 0 0 60px hsl(var(--hue) 70% 45% / 0.45);
+  overflow: hidden;
+}
+.pl-logo img { width: 78%; height: 78%; object-fit: contain; }
+.pl-logo b { font: 800 34px/1 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; }
+.pl-logo.dim { opacity: 0.55; }
+.pl-head { margin: 0; font: 800 clamp(26px, 4vw, 40px)/1.05 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; letter-spacing: 0.02em; }
+.pl-line { margin: 0; max-width: 460px; line-height: 1.5; white-space: pre-line; color: var(--soft, var(--text)); }
+.pl-line .lv-spin { margin-right: 10px; }
+.pl-faces { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+.lv-bar .player-chip { white-space: nowrap; }
+.pl-play { display: inline-flex; align-items: center; gap: 8px; }
+.pl-buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+
+.pl-code {
+  position: absolute;
+  left: 50%;
+  bottom: 120px;
+  z-index: 6;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  width: min(360px, calc(100% - 32px));
+  padding: 20px 22px;
+  border-radius: 22px;
+  transform: translateX(-50%);
+  text-align: center;
+}
+.pl-code .pt-relay { max-width: 100%; }
+
+@media (max-width: 700px) {
+  .pf-strip.pl-strip { bottom: 86px; right: 16px; }
+  .pl-logo { width: 84px; height: 84px; }
+}
+
+/* Less movement asked for: the spinners stand still. */
+@media (prefers-reduced-motion: reduce) {
+  .pl-center .lv-spin { animation: none; }
+}

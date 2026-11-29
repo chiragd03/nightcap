@@ -26,7 +26,7 @@ func newKubeDeployer(p plan) *deployer {
 	}
 	b.slug = uniqueSlug(b.slug, dirFor, taken)
 	d := &deployer{dir: dirFor(b.slug), b: b, here: true, kube: true, out: make(chan deployMsg, 64)}
-	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey, b.aioKey}
+	d.secrets = []string{p.keys.tmdb, p.keys.ownerKey, p.keys.secretsKey}
 	if p.db.docker != nil {
 		d.secrets = append(d.secrets, p.db.docker.password)
 	} else if cfg, err := pgx.ParseConfig(normalizeURL(p.db.url)); err == nil && cfg.Password != "" {
@@ -47,7 +47,7 @@ func newKubeUpdater(s savedServer) *deployer {
 func (d *deployer) runKube(ctx context.Context, step func(string, func() (string, error)) bool) {
 	k := d.b.plan.kube
 	if d.update != "" {
-		_, _, serverName, _ := d.b.kubeNames()
+		_, serverName, _ := d.b.kubeNames()
 		sel := kubeSelector(d.b.slug)
 		ok := step("Getting the newest version", func() (string, error) {
 			if n, err := kubectl(ctx, k.context, "-n", k.namespace, "get", "deployment/"+serverName, "-o", "jsonpath={.spec.replicas}"); err == nil && strings.TrimSpace(n) == "0" {
@@ -78,7 +78,7 @@ func (d *deployer) runKube(ctx context.Context, step func(string, func() (string
 		}
 		return
 	}
-	dbName, aioName, serverName, _ := d.b.kubeNames()
+	dbName, serverName, _ := d.b.kubeNames()
 	kc := func(args ...string) error {
 		out, err := kubectl(ctx, k.context, args...)
 		for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -129,9 +129,6 @@ func (d *deployer) runKube(ctx context.Context, step func(string, func() (string
 	})
 	if ok && d.b.plan.db.docker != nil {
 		ok = step("Starting the database", func() (string, error) { return wait("statefulset/"+dbName, 5*time.Minute) })
-	}
-	if ok && d.b.plan.keys.ownAIO {
-		ok = step("Starting AIOStreams", func() (string, error) { return wait("deployment/"+aioName, 5*time.Minute) })
 	}
 	ok = ok && step("Starting Nightcap", func() (string, error) {
 		return wait("deployment/"+serverName, 8*time.Minute)

@@ -4,6 +4,10 @@
 
 export type Key = 'up' | 'down' | 'left' | 'right' | 'ok' | 'back'
   | 'playpause' | 'play' | 'pause' | 'stop' | 'ff' | 'rw' | 'next' | 'prev' | 'chup' | 'chdown'
+  | Digit
+/** The remote's number keys (and a keyboard's, the number pad's too): a watch party's code. */
+export type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+export const isDigit = (k: Key | null): k is Digit => k !== null && k.length === 1 && k >= '0' && k <= '9'
 
 const BY_CODE: Record<number, Key> = {
   37: 'left', 38: 'up', 39: 'right', 40: 'down', 13: 'ok',
@@ -24,5 +28,12 @@ const typing = (el: Element | null) => el instanceof HTMLInputElement || el inst
 
 export function keyOf(e: KeyboardEvent): Key | null {
   if (e.key === 'Backspace') return typing(document.activeElement) ? null : 'back'
-  return BY_NAME[e.key] ?? BY_CODE[e.keyCode] ?? null
+  const named = BY_NAME[e.key] ?? BY_CODE[e.keyCode]
+  if (named) return named
+  // (Digits: in a text field they're the field's; else the number row's 48-57, the number pad's 96-105.)
+  if (typing(document.activeElement)) return null
+  if (e.keyCode >= 48 && e.keyCode <= 57) return String(e.keyCode - 48) as Digit
+  if (e.keyCode >= 96 && e.keyCode <= 105) return String(e.keyCode - 96) as Digit
+  if (/^[0-9]$/.test(e.key)) return e.key as Digit
+  return null
 }

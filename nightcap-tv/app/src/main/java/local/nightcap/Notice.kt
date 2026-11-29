@@ -32,7 +32,8 @@ object Notice {
         note.visibility = View.VISIBLE
         note.animate().cancel()
         note.translationY = -6 * dp
-        note.animate().alpha(1f).translationY(0f).setDuration(200).withEndAction {
+        // (No delay carried over from the last one's fade-out: shown at once.)
+        note.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(200).withEndAction {
             note.animate().alpha(0f).setStartDelay(2_400).setDuration(400).start()
         }.start()
     }

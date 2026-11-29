@@ -163,5 +163,10 @@
 .owner-tool:hover .owner-tool-go { color: var(--text); transform: translateX(2px); }
 @media (max-width: 700px) { .owner-actions { grid-template-columns: min(280px, 100%); } }
 
+/* Watch parties: the relay saved, its facts in two columns (a long address wraps). */
+.owner-relay-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 6px 0 0; font-size: 13px; }
+.owner-relay-facts dt { color: var(--muted); }
+.owner-relay-facts dd { margin: 0; color: var(--text); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+
 /* An import's household that's here under another name: that name, quieter. */
 .owner-here { font-weight: 500; color: var(--muted); }

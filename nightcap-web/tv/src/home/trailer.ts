@@ -51,8 +51,9 @@ export const sound = {
   },
 }
 
-/** "Quiet enough to talk over": the Android TV's 0.1 (about -20 dB), on YouTube's 0-100 scale. */
-export const VOLUME = 10
+/** The trailer's sound on Home, on YouTube's 0-100 scale: low, but heard on a TV's speakers (YouTube's
+ * scale isn't the Android TV's player's: its 10 was barely audible). The sound button mutes it. */
+export const VOLUME = 40
 
 // A trailer that failed twice isn't tried again for 10 minutes.
 const failed = new Map<string, number>()

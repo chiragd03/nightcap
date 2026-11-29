@@ -57,6 +57,35 @@ object Profiles {
         }
     }
 
+    /** Where this server's TVs start and find watch parties, and how they time them (the profile list's
+     *  "party"), or null. */
+    fun partySettings(): Party.Settings? = runCatching {
+        partySettingsOf(JSONObject(prefs().getString(KEY_LIST, null) ?: return null).optJSONObject("party") ?: return null)
+    }.getOrNull()
+
+    /** The profile list's "party" read: the server's relay ([Party.Settings.host], null without one) and the
+     *  household's ([Party.Settings.join]), each address that fails the TV's check left out, and the timings
+     *  in whole seconds (as the server's [party] settings), each one there and above 0; else null. */
+    fun partySettingsOf(o: JSONObject): Party.Settings? = runCatching {
+        fun ms(name: String) = o.getLong(name).also { require(it > 0) } * 1000
+        val timings = Party.Timings(ms("countdownSeconds"), ms("jumpWaitSeconds"), ms("stallWaitSeconds"), ms("behindSeconds"),
+            ms("joinGiveUpSeconds"), ms("goodMatchSeconds"))
+        val host = o.optJSONObject("host")?.let(::relayOf)
+        val list = o.optJSONArray("join")
+        val join = if (list == null) emptyList() else (0 until list.length()).mapNotNull { list.optJSONObject(it)?.let(::relayOf) }
+            .filter { it.url != host?.url }.distinctBy { it.url }
+        Party.Settings(host, join, timings)
+    }.getOrNull()
+
+    /** A relay as the server sends it ({url, name, home, relayId}): its address re-checked for safety
+     *  ([PartyAddress]), [Party.Relay.home] from that check; null when it fails. */
+    fun relayOf(o: JSONObject): Party.Relay? {
+        val url = o.optString("url")
+        val home = PartyAddress.home(url) ?: return null
+        val name = o.optString("name").takeIf { !o.isNull("name") && it.isNotBlank() } ?: url.substringAfter("://")
+        return Party.Relay(url, name, home, o.optString("relayId").takeIf { !o.isNull("relayId") && it.isNotEmpty() })
+    }
+
     /** Switches to [profile]: what's cached for the last one is set aside. */
     fun choose(profile: Profile) {
         if (profile.id == currentId) return

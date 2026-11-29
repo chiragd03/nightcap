@@ -23,9 +23,6 @@ type ownerInfo struct {
 	households, profiles, devices int
 	version, latest               string
 	update                        bool
-	aioVersion, aioTested         string
-	aioOK                         bool
-	hasAIO                        bool
 }
 
 // ownerKeyOf is the owner key kept in a server's folder (nightcap.env, or Kubernetes' secret.yaml).
@@ -84,16 +81,9 @@ func ownerOf(addr, key string, wait time.Duration) (*ownerInfo, error) {
 	var v struct {
 		Version, Latest string
 		Update          bool
-		AIOStreams      *struct {
-			Version, Tested string
-			OK              bool
-		}
 	}
 	if get("/server/version.json", &v) == nil {
 		o.version, o.latest, o.update = plainText(v.Version), plainText(v.Latest), v.Update
-		if v.AIOStreams != nil {
-			o.hasAIO, o.aioVersion, o.aioTested, o.aioOK = true, plainText(v.AIOStreams.Version), plainText(v.AIOStreams.Tested), v.AIOStreams.OK
-		}
 	}
 	return o, nil
 }

@@ -36,6 +36,8 @@ describe('calls', () => {
     await tvHost.play('series', 'tt1:2:3', { binge: 'grp|x', audio: null, more: true })
     expect(call).toHaveBeenCalledWith('/launcher/play/series/tt1%3A2%3A3.json?audio=*&binge=grp%7Cx&more=1', { timeout: 90_000 })
     expect(playPath('movie', 'tt9', { audio: 'hi' })).toBe('/launcher/play/movie/tt9.json?audio=hi')
+    // (A party's every add-on, asked again under the links' token while add-ons are still answering.)
+    expect(playPath('movie', 'tt9', { all: true, again: 'tok_1', pending: 2 })).toBe('/launcher/play/movie/tt9.json?audio=*&all=1&again=tok_1&pending=2')
   })
 
   test('no connection is a TypeError, and only that', async () => {

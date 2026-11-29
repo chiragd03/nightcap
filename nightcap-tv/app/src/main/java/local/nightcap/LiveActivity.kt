@@ -128,6 +128,7 @@ class LiveActivity : TvActivity() {
     }
 
     private fun load() {
+        if (isDestroyed) return
         // (Nothing on screen yet: say so, rather than a blank page.)
         if (page == null) say("Loading Live TV…", waiting = true)
         io.execute { loadNow() }
@@ -390,7 +391,7 @@ class LiveActivity : TvActivity() {
         // (Only the newest ask's answer is used: an older one for the same channel would make a second player.)
         val gen = ++previewGen
         io.execute {
-            val got = runCatching { Live.play(channel.id) }.getOrNull() ?: return@execute
+            val got = runCatching { Live.play(channel.id, preview = true) }.getOrNull() ?: return@execute
             handler.post {
                 if (gen != previewGen || previewing != channel.id || isFinishing || !hasWindowFocus()) return@post
                 preview?.release()
@@ -441,6 +442,7 @@ class LiveActivity : TvActivity() {
         io.execute {
             val ok = Live.favourite(channel.id, on)
             handler.post {
+                if (isDestroyed) return@post
                 Notice.show(this, if (!ok) "Couldn't save that. Try again." else if (on) "Added to My channels" else "Taken out of My channels")
                 if (ok) load()
             }
@@ -737,11 +739,12 @@ class LiveActivity : TvActivity() {
         /** A player for live streams: HLS when the server says so, and redirects followed from the
          *  server's playback link (https) to the channel's own address (often http). */
         @OptIn(UnstableApi::class)
-        fun player(context: Context): ExoPlayer {
+        fun player(context: Context, speed: LiveSpeed? = null): ExoPlayer {
             val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000)
             return ExoPlayer.Builder(context)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
+                .apply { speed?.let { setLivePlaybackSpeedControl(it) } }
                 .build()
         }
 
@@ -762,4 +765,21 @@ class LiveActivity : TvActivity() {
             return true
         }
     }
+}
+
+/** media3's own live speed control (it nudges the speed to keep a set distance from the live edge),
+ *  held at 1x while [fixed]: in a watch party the party's own loop sets the speed, and the two mustn't
+ *  pull against each other. Otherwise it's media3's own, as it was. */
+@OptIn(UnstableApi::class)
+class LiveSpeed : androidx.media3.exoplayer.LivePlaybackSpeedControl {
+    private val own = androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl.Builder().build()
+    var fixed = false
+
+    override fun setLiveConfiguration(liveConfiguration: androidx.media3.common.MediaItem.LiveConfiguration) =
+        own.setLiveConfiguration(liveConfiguration)
+    override fun setTargetLiveOffsetOverrideUs(liveOffsetUs: Long) = own.setTargetLiveOffsetOverrideUs(liveOffsetUs)
+    override fun notifyRebuffer() = own.notifyRebuffer()
+    override fun getAdjustedPlaybackSpeed(liveOffsetUs: Long, bufferedDurationUs: Long): Float =
+        if (fixed) 1f else own.getAdjustedPlaybackSpeed(liveOffsetUs, bufferedDurationUs)
+    override fun getTargetLiveOffsetUs(): Long = own.targetLiveOffsetUs
 }

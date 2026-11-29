@@ -67,7 +67,7 @@ func TestServerScreenWideAndLive(t *testing.T) {
 	m := serverModel(t, s)
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
 	var cmd tea.Cmd
-	m, cmd = m.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"aiostreams", "running", "healthy", 0}, {"server", "running", "healthy", 0}},
+	m, cmd = m.Update(statusMsg{dir: s.Dir, st: serverStatus{parts: []part{{"db", "running", "healthy", 0}, {"server", "running", "healthy", 0}},
 		answers: true, name: "Home", mode: "home", households: 2, newer: "yes"}})
 	if cmd == nil {
 		t.Error("no next look after a look")

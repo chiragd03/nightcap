@@ -238,6 +238,8 @@ def _title_extras(imdb_id, ctype):
     videos = youtube_videos(d.get("videos"))
     return {
         "name": d.get("title") or d.get("name"),
+        # (Its name in its own language, "La casa de papel": files are often named by it.)
+        "originalName": d.get("original_title") or d.get("original_name"),
         "year": (d.get("release_date") or d.get("first_air_date") or "")[:4],
         "rating": round(d.get("vote_average") or 0, 1),
         "overview": d.get("overview") or "",

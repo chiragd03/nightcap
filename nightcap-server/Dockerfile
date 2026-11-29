@@ -7,9 +7,8 @@ WORKDIR /web
 COPY nightcap-web/package.json nightcap-web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY nightcap-web/ ./
-# (--build-arg NIGHTCAP_PRIVATE_HANDLER=1: an optional extension goes in, from files git doesn't keep.
-# Only this stage sees its source: the image keeps the built app.)
-ARG NIGHTCAP_PRIVATE_HANDLER
+# (No private code in it: optional extensions are loaded from the server as the apps run; see
+# extensions.py.)
 RUN npm run build
 # Compressed copies of the built text files (Brotli, and gzip for the rest), sent to a browser that
 # takes them (api.py, web_app): about a quarter the size, and no work per request.
@@ -21,13 +20,9 @@ WORKDIR /app
 COPY nightcap-server/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY nightcap-server/nightcap ./nightcap
-# (--build-arg NIGHTCAP_PRIVATE_HANDLER=1: the server's optional extension stays in, from files git
-# doesn't keep; without it, the image has none, even when the folder is there.)
-ARG NIGHTCAP_PRIVATE_HANDLER
-RUN if [ -z "$NIGHTCAP_PRIVATE_HANDLER" ]; then rm -rf ./nightcap/private; fi
-# (Readable by the server's own user whatever it was on the machine that built it: a folder kept
-# owner-only there would otherwise be copied unreadable, and the extension silently left out.)
-RUN if [ -d ./nightcap/private ]; then chmod -R a+rX ./nightcap/private; fi
+# (The server's extensions aren't in the image: it downloads them as it starts, if it's set up to; see
+# extensions.py. A local folder of them is never copied in.)
+RUN rm -rf ./nightcap/private
 # The tables, set up by the server itself when it starts (schema.py).
 COPY nightcap-server/db/schema.sql ./db/schema.sql
 COPY --from=web /web/dist ./web

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { profile } from '../api'
 import { avatarOf, avatarSrc } from '../avatars'
 import Icon from '../components/Icon'
+import Households from '../components/Households'
 import type { Profile } from '../types'
 import './Profiles.css'
 import { useLimits } from '../limits'
@@ -112,6 +113,8 @@ function ProfilesScreen() {
         {admin && list && list.length > 1 && (
           <button className="who-manage" onClick={() => navigate('/settings/profiles')}>Manage profiles</button>
         )}
+        {/* The other households this browser has joined, to switch to (and another to join). */}
+        <Households join />
       </div>
       <p className="who-hint">You can switch profiles any time from the menu</p>
     </div>

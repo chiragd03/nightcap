@@ -9,14 +9,20 @@
 // address, and the file server has to let this page read it (CORS). When it doesn't, or anything
 // here fails, the player plays the file the plain way instead.
 
-import { ALL_FORMATS, Conversion, Input, Mp4OutputFormat, Output, StreamTarget, UrlSource, canEncodeAudio } from 'mediabunny'
+import { ALL_FORMATS, Conversion, EncodedPacketSink, Input, Mp4OutputFormat, Output, StreamTarget, UrlSource, canEncodeAudio } from 'mediabunny'
 import type { AudioCodec, InputAudioTrack, InputVideoTrack } from 'mediabunny'
+import { conversionSpeed, within, type SpeedSample } from './smartSpeed'
 
 /** How much is converted ahead of what's playing (by time, and by size: the browser's buffer holds a
  * few hundred MB at most, about 40 s of 4K), and how much already played is kept. */
 const AHEAD_S = 90
 const AHEAD_BYTES = 80 * 1024 * 1024
 const BEHIND_S = 20
+/** A jump this little past what's converted, with the conversion going on towards it: waited for, not a
+ * new conversion (which would throw away what it has, and start late). */
+const REACH_S = 20
+/** A key lookup reads the file over the network: one taking longer than this isn't waited for. */
+const KEY_LOOKUP_MS = 1_500
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
@@ -74,6 +80,43 @@ export async function probe(url: string, reading: (input: Input) => void = () =>
   }
 }
 
+/** The first keyframe (a picture that starts on its own) at or after [s] seconds, from the file's own index;
+ * [s] itself when it can't tell (no index, the end of the file). A start or a jump there shows exactly that
+ * picture; anywhere else the picture comes from the keyframe before it, a little earlier in the film. */
+export async function keyAtOrAfter(found: Probe, s: number, ms = KEY_LOOKUP_MS): Promise<number> {
+  // (A slow link, or a file without an index: the spot itself, a keyframe or not, rather than a wait.)
+  return within(lookUpKey(found, s), ms, s)
+}
+
+async function lookUpKey(found: Probe, s: number): Promise<number> {
+  const track = found.video
+  if (!track) return s
+  try {
+    const sink = new EncodedPacketSink(track)
+    const at = await sink.getKeyPacket(s, { metadataOnly: true })
+    if (at && at.timestamp >= s - 0.001) return at.timestamp
+    const next = at ? await sink.getNextKeyPacket(at, { metadataOnly: true }) : await sink.getKeyPacket(0, { metadataOnly: true })
+    return next && next.timestamp >= s ? next.timestamp : s
+  } catch {
+    return s
+  }
+}
+
+/** Where the run that started at [runStart] seconds has converted to: the end of the buffered range it's
+ * filling (the one that holds its start), never another range left from an earlier run; 0 when it has
+ * nothing yet. */
+export function runEnd(b: Pick<TimeRanges, 'length' | 'start' | 'end'> | undefined, runStart: number): number {
+  if (b) for (let i = 0; i < b.length; i++) if (b.start(i) <= runStart + 1 && b.end(i) > runStart) return b.end(i)
+  return 0
+}
+
+/** Whether a jump to [t] seconds is just past what the run from [runStart] has converted (it's still
+ * converting towards it): waited for, not a new run. */
+export function inReachOf(b: Pick<TimeRanges, 'length' | 'start' | 'end'> | undefined, runStart: number, converting: boolean, t: number) {
+  const end = runEnd(b, runStart)
+  return converting && end > runStart && t >= end - 1 && t <= end + REACH_S
+}
+
 /** The audio track to play: the wanted language (or the original, or the first). */
 export function pickAudio(found: Probe, want?: string | null, original?: string | null) {
   return found.audio.find(a => a.language === want) ?? found.audio.find(a => a.language === original) ?? found.audio[0]
@@ -92,6 +135,11 @@ export class SmartPlayer {
   // What's been appended so far, for its bitrate (bytes a second).
   private bytes = 0
   private seconds = 0
+  /** The run converting now: where it started (s), and whether it's still going. */
+  private runStart = 0
+  private converting = false
+  /** How far the conversion had got, now and then, while it wasn't held back (for its speed). */
+  private samples: SpeedSample[] = []
   private readonly onSeeking = () => this.seeked()
 
   private video: HTMLVideoElement
@@ -109,6 +157,9 @@ export class SmartPlayer {
   /** Converts from [start] seconds on, replacing any conversion that's running. */
   private async from(start: number) {
     const run = ++this.run
+    this.runStart = start
+    this.converting = true
+    this.samples = []
     await this.conversion?.cancel().catch(() => {})
     if (this.stopped || run !== this.run) return
     try {
@@ -143,6 +194,7 @@ export class SmartPlayer {
       if (!this.conversion.isValid) throw new Error(`Can't convert: ${this.conversion.discardedTracks.map(d => d.reason).join(', ')}`)
       await this.conversion.execute()
       await wrote
+      if (run === this.run) this.converting = false
       if (run === this.run && this.source.readyState === 'open' && !this.buffer?.updating) this.source.endOfStream()
     } catch (e) {
       if (run === this.run && !this.stopped && (e as Error)?.name !== 'ConversionCanceledError') this.onError(e)
@@ -163,7 +215,9 @@ export class SmartPlayer {
       sb.timestampOffset = start
       ;(sb as SourceBuffer & { _run?: number })._run = run
     }
-    // Not too far ahead of the picture: wait while more than that is buffered past it.
+    // Not too far ahead of the picture: wait while more than that is buffered past it. (Its speed counts
+    // only while it isn't held back here.)
+    if (this.bufferedAhead() > this.aheadLimit()) this.samples = []
     while (run === this.run && !this.stopped && this.bufferedAhead() > this.aheadLimit()) await sleep(1000)
     if (run !== this.run || this.stopped) return
     await this.evict()
@@ -186,6 +240,8 @@ export class SmartPlayer {
     await this.idle()
     this.bytes += data.byteLength
     this.seconds += Math.max(0, this.bufferedEnd() - before)
+    this.samples.push({ at: Date.now(), end: runEnd(sb.buffered, this.runStart) })
+    if (this.samples.length > 200) this.samples.shift()
     // The first picture of a run: the video goes to where it starts (resuming, or after a seek).
     if (first && sb.buffered.length && Math.abs(this.video.currentTime - start) > 1) this.video.currentTime = sb.buffered.start(0)
   }
@@ -222,9 +278,31 @@ export class SmartPlayer {
   }
 
   private seeked() {
-    const b = this.buffer?.buffered, t = this.video.currentTime
-    if (b) for (let i = 0; i < b.length; i++) if (b.start(i) <= t && t < b.end(i) - 1) return
+    const t = this.video.currentTime
+    if (this.isBuffered(t) || this.inReach(t)) return
     this.from(t)
+  }
+
+  /** Whether [t] seconds is just past what this run has converted, which it's still converting towards. */
+  private inReach(t: number) {
+    return inReachOf(this.buffer?.buffered, this.runStart, this.converting, t)
+  }
+
+  /** How many seconds of film the conversion makes per second of real time lately (null: not known yet,
+   * or it's held back, ahead of the picture as far as it goes). */
+  speed(): number | null { return this.converting ? conversionSpeed(this.samples, Date.now()) : null }
+
+  /** Whether the picture at [t] seconds is converted already (a jump there lands exactly). */
+  isBuffered(t: number) {
+    const b = this.buffer?.buffered
+    if (b) for (let i = 0; i < b.length; i++) if (b.start(i) <= t && t < b.end(i) - 1) return true
+    return false
+  }
+
+  /** Where a jump to [s] seconds should go to land as asked: [s] when it's converted already, else the next
+   * keyframe at or after it (the conversion starts there; the picture then waits in place for the party). */
+  async landingFor(s: number): Promise<number> {
+    return this.isBuffered(s) || this.inReach(s) ? s : keyAtOrAfter(this.found, s)
   }
 
   destroy() {

@@ -11,7 +11,7 @@ import (
 
 func samplePlan(where, mode string, db bool) plan {
 	p := plan{where: where, mode: mode,
-		keys:     keysPlan{tmdb: "tmdbkey0123456789", ownAIO: true, ownerKey: "AAAA-BBBB-CCCC-DDDD", secretsKey: "secretsecretsecretsecret"},
+		keys:     keysPlan{tmdb: "tmdbkey0123456789", ownerKey: "AAAA-BBBB-CCCC-DDDD", secretsKey: "secretsecretsecretsecret"},
 		settings: settingsPlan{name: "Nightcap at Home", country: "CA", timezone: "America/Toronto"}}
 	if mode == "cloud" {
 		p.settings.address = "https://tv.example.com"
@@ -28,8 +28,8 @@ func samplePlan(where, mode string, db bool) plan {
 func TestBundleHomeLinux(t *testing.T) {
 	b := makeBundle(samplePlan("files", "home", true), true)
 	c := b.compose()
-	for _, want := range []string{"name: nightcap-at-home", "network_mode: host", "127.0.0.1:55432:5432", "127.0.0.1:3000:3000",
-		"condition: service_healthy", "platform: linux/amd64", "db-data:", "aiostreams-data:"} {
+	for _, want := range []string{"name: nightcap-at-home", "network_mode: host", "127.0.0.1:55432:5432",
+		"condition: service_healthy", "platform: linux/amd64", "db-data:"} {
 		if !strings.Contains(c, want) {
 			t.Errorf("compose hasn't %q", want)
 		}
@@ -41,16 +41,16 @@ func TestBundleHomeLinux(t *testing.T) {
 			t.Errorf("nightcap.env hasn't %q:\n%s", want, env)
 		}
 	}
-	// Its own stream finder's address is a setting.
-	if !strings.Contains(env, "OWN_AIOSTREAMS_URL=http://127.0.0.1:3000") || strings.Contains(b.readme(), "stream-finder.sql") {
-		t.Errorf("stream finder:\n%s", env)
+	// Streams are the households' own add-ons: nothing of AIOStreams'.
+	if strings.Contains(strings.ToLower(c+env), "aiostreams") {
+		t.Errorf("AIOStreams in its files:\n%s\n%s", c, env)
 	}
 	// A home server refuses to start with a public address.
 	if strings.Contains(env, "PUBLIC_URL") {
 		t.Error("a home server is given PUBLIC_URL")
 	}
 	// No key in the files anyone can read.
-	for _, secret := range []string{"tmdbkey0123456789", "secretsecretsecretsecret", "dbpass123456", b.aioKey} {
+	for _, secret := range []string{"tmdbkey0123456789", "secretsecretsecretsecret", "dbpass123456"} {
 		if strings.Contains(c, secret) || strings.Contains(b.readme(), secret) {
 			t.Errorf("a key is in docker-compose.yml or the README")
 		}
@@ -68,7 +68,7 @@ func TestBundleDockerDesktop(t *testing.T) {
 		t.Error("on Docker Desktop the server's port should be published, not on the host's network")
 	}
 	env := envFile("", b.serverEnv())
-	if !strings.Contains(env, "@db:5432/") || b.ownAIOAddress() != "http://aiostreams:3000" {
+	if !strings.Contains(env, "@db:5432/") {
 		t.Errorf("not reached on Compose's network:\n%s", env)
 	}
 }
@@ -114,7 +114,7 @@ func TestReviewDeployDone(t *testing.T) {
 	m := toKeysScreen(t, "docker", true)
 	m = press(m, "k", "enter")
 	m, _ = m.Update(tmdbChecked{key: "k", ok: true})
-	m = press(m, "enter", "enter", "enter") // the stream finder, the name, the country
+	m = press(m, "enter", "enter") // the name, the country
 	if m.(app).screen != reviewScreenID {
 		t.Fatal("not on Review")
 	}

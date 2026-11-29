@@ -1,0 +1,163 @@
+/* The watch party over its film, after the TV's: a round strip on the title line, toasts top left, the
+   "Getting everyone ready" card in the middle, the party's panel on the right (a sheet on phones). */
+
+.pf-face {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  background: var(--tint);
+}
+.pf-face img { width: 66%; height: 66%; }
+.pf-face.ring { box-shadow: 0 0 0 2px #1a2130; }
+.pf-face.away { opacity: 0.4; }
+.lamp { color: var(--lamp); }
+.muted { color: var(--muted); }
+
+/* The strip: top right, over the picture, with the controls. */
+.pf-strip {
+  position: absolute;
+  top: 22px;
+  right: clamp(20px, 3vw, 40px);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 16px 0 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(14, 19, 31, 0.72);
+  backdrop-filter: blur(14px);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition: opacity 0.35s ease;
+}
+.pf-strip.idle { opacity: 0; pointer-events: none; }
+.pf-strip:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+.pf-faces { display: flex; }
+.pf-faces .pf-face + .pf-face { margin-left: -8px; }
+.pf-strip-status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+.pf-strip-status span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Toasts: top left, at most three, each fading after a few seconds. */
+.pf-toasts {
+  position: absolute;
+  top: 82px;
+  left: clamp(20px, 3vw, 40px);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+}
+.pf-toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px 7px 8px;
+  border-radius: 999px;
+  background: rgba(14, 19, 31, 0.82);
+  backdrop-filter: blur(14px);
+  font-size: 13px;
+  animation: pf-toast 4.4s ease forwards;
+}
+.pf-toast:not(:has(.pf-face)) { padding-left: 14px; }
+.pf-badge { animation: none; gap: 12px; padding: 9px 9px 9px 14px; }
+.pf-badge svg { color: var(--lamp); }
+@keyframes pf-toast { 0% { opacity: 0; } 5% { opacity: 1; } 90% { opacity: 1; } 100% { opacity: 0; } }
+.pf-chip { padding: 4px 10px; border-radius: 999px; background: rgba(246, 183, 60, 0.18); color: var(--lamp); font-size: 12px; font-weight: 700; }
+
+/* The countdown card. */
+.pf-card-dim { position: absolute; inset: 0; z-index: 7; display: grid; place-items: center; background: rgba(5, 7, 12, 0.62); padding: 16px; }
+.pf-card { width: min(460px, 100%); padding: 26px 30px 24px; display: flex; flex-direction: column; align-items: center; text-align: center; }
+.pf-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.16em; color: var(--muted); white-space: pre; }
+.pf-eyebrow.lamp { color: var(--lamp); }
+.pf-card-faces { display: flex; align-items: center; gap: 6px; margin-top: 16px; }
+.pf-card-ring { display: grid; place-items: center; width: 62px; height: 62px; border-radius: 50%; border: 2px solid rgba(238, 241, 247, 0.35); border-top-color: rgba(238, 241, 247, 0.9); animation: spin 1.2s linear infinite; }
+.pf-card-ring > * { animation: spin 1.2s linear infinite reverse; }
+.pf-card-ring.small { width: 50px; height: 50px; }
+.pf-card-ring.ok { border-color: #7edfa3; animation: none; }
+.pf-card-ring.ok > * { animation: none; }
+.pf-more { margin-left: 6px; font-weight: 700; color: rgba(238, 241, 247, 0.7); }
+.pf-card-ready { margin: 14px 0 0; padding-bottom: 16px; width: 100%; border-bottom: 1px solid rgba(255, 255, 255, 0.1); color: rgba(238, 241, 247, 0.75); font-weight: 600; white-space: pre; }
+.pf-card-number { margin: 10px 0 0; font: 800 110px/1 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; animation: pf-pop 0.26s ease; }
+@keyframes pf-pop { from { transform: scale(1.25); opacity: 0.3; } }
+.pf-card-foot { margin: 14px 0 0; font-weight: 600; }
+
+/* The party's panel. */
+.pf-panel-scrim { position: absolute; inset: 0; z-index: 8; background: rgba(0, 0, 0, 0.3); }
+.pf-panel {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: min(380px, calc(100vw - 32px));
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  padding: 18px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-radius: 22px;
+  animation: pf-panel 0.18s ease;
+}
+@keyframes pf-panel { from { opacity: 0; transform: scale(0.96); transform-origin: top right; } }
+.pf-count { margin: 0; font: 800 28px/1 'Big Shoulders', 'Big Shoulders Fallback', sans-serif; }
+.pf-catch { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 14px; border-radius: 16px; }
+.pf-catch div { flex: 1; }
+.pf-catch p { margin: 0; font-weight: 600; font-size: 13px; }
+.pf-catch small { color: var(--muted); }
+.pf-people { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pf-person { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pf-person p { margin: 0; font-size: 13px; font-weight: 600; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.pf-person small { font-size: 12px; }
+.pf-panel hr { width: 100%; border: 0; border-top: 1px solid rgba(255, 255, 255, 0.08); margin: 2px 0; }
+.pf-nudge-head { margin: 0; font-size: 13px; font-weight: 600; white-space: pre; }
+.pf-nudges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pf-nudges .pt-pill { padding: 6px 12px; font-size: 13px; }
+.pf-leave { display: flex; align-items: center; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+.pf-leave .pt-pill { padding: 7px 14px; font-size: 13px; }
+.pf-leave small { font-size: 12px; }
+
+/* A phone: the panel is a sheet from the bottom. */
+@media (max-width: 600px) {
+  .pf-panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 75%; border-radius: 22px 22px 0 0; }
+  .pf-strip b { display: none; }
+  .pf-toasts { top: 72px; }
+}
+
+/* The party's own lines over the picture: the browser wouldn't start the film, the sound is off, the party
+   moved to another tab. */
+.pf-blocked { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: rgba(5, 7, 12, 0.45); }
+.pf-sound {
+  position: absolute;
+  bottom: 140px;
+  left: 50%;
+  z-index: 4;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(14, 19, 31, 0.86);
+  backdrop-filter: blur(14px);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+.pf-sound b { color: var(--lamp); }
+.pf-elsewhere { position: absolute; inset: 0; z-index: 9; display: grid; place-items: center; align-content: center; gap: 16px; background: rgba(5, 7, 12, 0.86); text-align: center; padding: 24px; }
+
+/* Less movement asked for: nothing spins, pops or slides; toasts still fade. */
+@media (prefers-reduced-motion: reduce) {
+  .pf-card-ring, .pf-card-ring > *, .pf-card-number, .pf-panel { animation: none; }
+}
+
+/* A phone: the sound chip in one line, near the top, clear of the title. */
+@media (max-width: 600px) {
+  .pf-sound { top: 78px; bottom: auto; white-space: nowrap; font-size: 14px; }
+}

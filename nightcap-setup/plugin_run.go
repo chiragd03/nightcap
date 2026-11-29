@@ -65,11 +65,12 @@ func composeHostNet(dir string) bool {
 	return strings.Contains(string(data), "network_mode: host")
 }
 
-// override is the override file for [plugins] ("" when there are none).
+// override is the override file for a server's [plugins] ("" when there are none). One whose image
+// was never got isn't run: it may not stop the server from starting.
 func override(all []savedPlugin) string {
 	var plugins []savedPlugin
 	for _, p := range all {
-		if p.Image != "" { // (one whose image was never got isn't run)
+		if p.Image != "" {
 			plugins = append(plugins, p)
 		}
 	}
@@ -209,10 +210,7 @@ func (o *pluginOp) runDocker(step stepFn) bool {
 			if o.p.Image == "" {
 				return "", nil // (its image was never got: it never ran)
 			}
-			if _, err := composeLong(dir, "rm", "-sf", o.p.Service); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such service") {
-				return "", err
-			}
-			return "", nil
+			return "", removeComposeService(dir, o.p.Service)
 		}) && step("Telling the server", func() (string, error) {
 			if err := o.keepPlugin(true); err != nil {
 				return "", err
@@ -329,4 +327,40 @@ func freshServer(s savedServer) savedServer {
 		}
 	}
 	return s
+}
+
+// removeComposeService stops and removes a service's containers in a server's Compose project, by
+// the project's and service's labels too (it may no longer be in the files: Compose wouldn't know it).
+func removeComposeService(dir, service string) error {
+	if _, err := composeLong(dir, "rm", "-sf", service); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such service") {
+		return err
+	}
+	project := composeProject(dir)
+	if project == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=com.docker.compose.project="+project,
+		"--filter", "label=com.docker.compose.service="+service).Output()
+	if err != nil {
+		return fmt.Errorf("couldn't look for its container: %v", err)
+	}
+	if ids := strings.Fields(string(out)); len(ids) > 0 {
+		if out, err := exec.CommandContext(ctx, "docker", append([]string{"rm", "-f"}, ids...)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("couldn't remove its container: %s", firstLine(strings.TrimSpace(string(out))))
+		}
+	}
+	return nil
+}
+
+// composeProject is a server's Compose project name (its compose file's "name:").
+func composeProject(dir string) string {
+	data, _ := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
+	for _, l := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(l, "name: "); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

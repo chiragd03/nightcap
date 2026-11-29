@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { device, onIdentityChange, profile, profiles } from './api'
-import { keep, PROFILES, readKept } from './kept'
+import { device, identifyAll, onIdentityChange, profile, profiles } from './api'
+import { keep, profilesKey, readKept } from './kept'
+import { setPartyMe, setPartySettings } from './party/lite'
 import type { Profile } from './types'
 
 // Who's using the app: whether this browser has joined a household, and the profile watching.
@@ -24,10 +25,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [ids, setIds] = useState(read)
   // (The device key the profiles are for: another household's key, its own profiles.)
   const keyFor = useRef(ids.key)
-  const [all, setAll] = useState<Profile[]>(() => readKept<Profile[]>(PROFILES) ?? [])
+  const [all, setAll] = useState<Profile[]>(() => readKept<Profile[]>(profilesKey()) ?? [])
   const [status, setStatus] = useState<Session['profiles']>('loading')
   const [tick, setTick] = useState(0)
 
+  // (A sign-in kept from before households were told apart: which household it is, where that can be told.)
+  useEffect(() => { void identifyAll() }, [])
   useEffect(() => onIdentityChange(() => {
     const now = read()
     setIds(now)
@@ -44,12 +47,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     let gone = false
     profiles().then(r => {
       if (gone) return
-      setAll(r.profiles); setStatus('ready'); keep(PROFILES, r.profiles)
+      setAll(r.profiles); setStatus('ready'); keep(profilesKey(), r.profiles)
+      // (With them, where this server's watch parties are: the menu's Join party follows them.)
+      setPartySettings(r.party)
     }, () => { if (!gone) setStatus('failed') })
     return () => { gone = true }
   }, [ids.key, ids.profileId, tick])
 
   const me = all.find(p => p.id === ids.profileId)
+  // (This browser's name and picture in a watch party's room.)
+  setPartyMe(me)
   const reload = useCallback(() => { setStatus('loading'); setTick(t => t + 1) }, [])
   return (
     <SessionContext.Provider value={{ joined, profileId: ids.profileId, me, all, profiles: status, reload }}>

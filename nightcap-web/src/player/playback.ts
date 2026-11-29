@@ -63,6 +63,8 @@ export class Progress {
    * moment mid-switch or reconnecting); [finished]: the end reached (saved as the whole length). */
   next(session: Session, positionMs: number, durationMs: number, finished = false): ProgressPart | null {
     if (!session.hasStarted()) return null
+    // (An episode ending in another language than the profile's may keep it as the show's: sent with this save.)
+    session.saving(positionMs, durationMs, finished)
     const duration = Math.round(durationMs)
     const position = Math.round(finished ? duration : positionMs)
     if (position <= 0 || !duration) return null

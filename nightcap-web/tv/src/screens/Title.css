@@ -21,3 +21,26 @@
 
 .posters-card { margin-right: 13rem; }
 .page-poster { width: 98rem; height: 147rem; }
+
+/* Watch together, beside an episodes row's heading (a film's Watch row too): shown while the row has focus;
+   its room kept always. Glass with a clear light edge; white when focused (pill_bg_outlined). */
+.row-head { display: flex; align-items: center; margin: 0 48rem; }
+.row-head .row-title { margin: 0; }
+.together {
+  display: flex;
+  align-items: center;
+  height: 30rem;
+  margin: 3rem 0 3rem 16rem;
+  padding: 0 18rem 0 16rem;
+  border: 0;
+  border-radius: 15rem;
+  background: rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 0 0 1rem rgba(255, 255, 255, 0.35);
+  color: var(--text);
+  font: 700 12rem/1 'Hanken', sans-serif;
+  white-space: nowrap;
+}
+.together svg { margin-right: 6rem; }
+.together[data-hidden] { visibility: hidden; }
+.together:focus { outline: none; background: rgba(255, 255, 255, 0.96); box-shadow: none; color: var(--ink); }
+.row.focused .row-head .row-title, .row-head:focus-within .row-title { color: var(--text); }

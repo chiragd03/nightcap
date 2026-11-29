@@ -6,4 +6,7 @@
 !nightcap-web
 nightcap-web/node_modules
 nightcap-web/dist
+nightcap-web/dist-extension
+nightcap-web/src/private
 **/__pycache__
+nightcap-server/nightcap/private

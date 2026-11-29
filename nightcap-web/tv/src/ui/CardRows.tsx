@@ -7,14 +7,15 @@ import type { Key } from '../keys'
 // the focused row at the top line (340 ms), the focused card pinned at the row's start (the
 // row slides under it, 320 ms), rows above faded out, each row remembering its card, the title
 // brightening on the focused row. Left on a row's first card opens the side panel; Right on its
-// last does nothing. Holding OK (500 ms) opens a card's menu instead of opening it.
+// last does nothing. Holding OK (500 ms) opens a card's menu instead of opening it. A row's heading may
+// have something beside it ([beside]: Watch together); Up from a card goes to it while it shows.
 
 export type RowOf<C> = { id: string; title: string; kind: string; items: C[] }
 export type RowFocus = { row: number; at: Record<string, number> }
 
 const LONG_PRESS_MS = 500
 
-export function CardRows<C extends { id: string }>({ rows, focus, onFocusCard, onPick, card, className }: {
+export function CardRows<C extends { id: string }>({ rows, focus, onFocusCard, onPick, card, className, beside }: {
   rows: RowOf<C>[]
   focus: RowFocus
   onFocusCard: (row: number, i: number) => void
@@ -22,6 +23,8 @@ export function CardRows<C extends { id: string }>({ rows, focus, onFocusCard, o
   /** A card's inside, by its row's kind; [load]: near enough to fetch pictures. */
   card: (row: RowOf<C>, item: C, i: number, load: boolean) => ReactNode
   className?: string
+  /** What sits beside a row's heading (it carries data-beside="{row index}"), if anything. */
+  beside?: (row: RowOf<C>, index: number) => ReactNode
 }) {
   const list = useRef<HTMLDivElement>(null)
   const [shift, setShift] = useState(0)
@@ -35,17 +38,18 @@ export function CardRows<C extends { id: string }>({ rows, focus, onFocusCard, o
         {rows.map((r, i) => (
           <OneRow key={r.id} row={r} index={i} focused={focus.row === i} above={i < focus.row}
             near={i >= focus.row - 1 && i <= focus.row + 3} at={Math.min(focus.at[r.id] ?? 0, r.items.length - 1)}
-            onFocusCard={onFocusCard} onPick={onPick} card={card} />
+            onFocusCard={onFocusCard} onPick={onPick} card={card} beside={beside ? beside(r, i) : null} />
         ))}
       </div>
     </div>
   )
 }
 
-const OneRow = memo(function OneRow<C extends { id: string }>({ row, index, focused, above, near, at, onFocusCard, onPick, card }: {
+const OneRow = memo(function OneRow<C extends { id: string }>({ row, index, focused, above, near, at, onFocusCard, onPick, card, beside }: {
   row: RowOf<C>; index: number; focused: boolean; above: boolean; near: boolean; at: number
   onFocusCard: (row: number, i: number) => void; onPick: (row: number, i: number) => void
   card: (row: RowOf<C>, item: C, i: number, load: boolean) => ReactNode
+  beside?: ReactNode
 }) {
   const track = useRef<HTMLDivElement>(null)
   const [shift, setShift] = useState(0)
@@ -62,7 +66,7 @@ const OneRow = memo(function OneRow<C extends { id: string }>({ row, index, focu
   const seenIds = new Map<string, number>()
   return (
     <div className={`row row-${row.kind}${focused ? ' focused' : ''}${above ? ' above' : ''}`}>
-      <span className="row-title">{row.title}</span>
+      {beside ? <span className="row-head"><span className="row-title">{row.title}</span>{beside}</span> : <span className="row-title">{row.title}</span>}
       <div ref={track} className="row-track" style={{ transform: `translateX(${-shift}px)` }}>
         {row.items.map((it, i) => {
           const load = (near && i >= at - 2 && i <= at + 10) || seen.current.has(it.id)
@@ -84,6 +88,7 @@ const OneRow = memo(function OneRow<C extends { id: string }>({ row, index, focu
   row: RowOf<C>; index: number; focused: boolean; above: boolean; near: boolean; at: number
   onFocusCard: (row: number, i: number) => void; onPick: (row: number, i: number) => void
   card: (row: RowOf<C>, item: C, i: number, load: boolean) => ReactNode
+  beside?: ReactNode
 }) => ReactNode
 
 /** The rows' focus and keys. [menuFor]: a card's long-press menu (none: OK opens at once). */
@@ -147,7 +152,12 @@ export function useCardRows<C extends { id: string }>({ root, rows, front, onOpe
       if (target) focusCard(n, Math.min(f.at[target.id] ?? 0, target.items.length - 1))
     }
     switch (key) {
-      case 'up': to(r - 1); return true
+      case 'up': {
+        // (The row's heading has something showing beside it (Watch together): there first.)
+        const by = root.current?.querySelector<HTMLElement>(`[data-beside="${r}"]`)
+        if (by && !by.hasAttribute('data-hidden') && focusEl(by)) return true
+        to(r - 1); return true
+      }
       case 'down': to(r + 1); return true
       case 'left': if (i === 0) latest.current.onLeftEdge(); else focusCard(r, i - 1); return true
       case 'right': if (i < row.items.length - 1) focusCard(r, i + 1); return true

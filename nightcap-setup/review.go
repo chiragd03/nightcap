@@ -80,11 +80,7 @@ func reviewView(p plan, d *deployer, width int, c choices) string {
 		row("Database", plain.Render(p.db.where)+good.Render("  ✓ connected"))
 	}
 	row("TMDB key", good.Render("✓ works"))
-	if p.keys.ownAIO {
-		row("Stream finder", plain.Render("included"))
-	} else {
-		row("Stream finder", plain.Render("none")+muted.Render("  (households add their own)"))
-	}
+	row("Streams", plain.Render("from each household's add-ons")+muted.Render("  (added in the web app)"))
 
 	b.WriteString("\n")
 	row("Image", muted.Render(d.b.image))

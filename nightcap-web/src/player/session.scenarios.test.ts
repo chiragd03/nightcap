@@ -11,7 +11,7 @@ import type { Play, Stream } from '../types'
 
 const TOK = 'abcdefghijklmnop0123'
 type LinkReply = { status: number; headers?: Record<string, string>; where?: { url: string; direct: boolean } } | 'hang'
-type HostReply = { status: number; retryAfter?: number } | 'silent' | 'opaque' | 'refused'
+type HostReply = { status: number; retryAfter?: number; body?: string } | 'silent' | 'opaque' | 'refused'
 
 const server = {
   play: null as Play | null,
@@ -64,7 +64,8 @@ function fakeFetch(url: string, init: RequestInit): Promise<Response> {
   // (A CORS refusal: only the page's own read fails; a plain ask still gets its answer, unread.)
   if (r === 'refused' && !plain) return Promise.reject(new TypeError('Failed to fetch'))
   if (r === 'opaque' || r === 'refused' || plain) return Promise.resolve({ type: 'opaque', status: 0, headers: new Headers(), body: null } as unknown as Response)
-  return Promise.resolve({ type: 'cors', status: r.status, headers: new Headers(r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {}), body: null } as unknown as Response)
+  return Promise.resolve({ type: 'cors', status: r.status, headers: new Headers(r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {}), body: null,
+    text: async () => r.body ?? '' } as unknown as Response)
 }
 
 function stream(i: number, more: Partial<Stream> = {}): Stream {
@@ -206,6 +207,40 @@ describe("the page's look at a host", () => {
     expect(view.open?.index).toBe(1)
   })
 
+  test('a busy file (a service’s 503, retry_after in its answer): the same file again, up to 3 times, then opened', async () => {
+    const busy = { status: 503, body: '{"error":"BUSY","message":"Busy with this file. Retry shortly.","retry_after":5}' }
+    server.host.set('https://cdn.test/f0', [busy, busy, busy, { status: 206 }])
+    await start(answer([stream(0), stream(1)]))
+    // (Asked again 5 s apart: not another copy meanwhile.)
+    await settle(14_000)
+    expect(view.open).toBe(null)
+    await settle(1_100)
+    expect(view.open?.index).toBe(0)
+    expect(server.failed).toEqual([])
+  })
+
+  test('a file still busy after 3 more asks: the next copy', async () => {
+    const busy = { status: 503, body: '{"error":"BUSY","retry_after":5}' }
+    server.host.set('https://cdn.test/f0', [busy])
+    await start(answer([stream(0), stream(1)]))
+    await settle(15_100)
+    expect(view.open?.index).toBe(1)
+  })
+
+  test('the wait it asks for is kept to 1–10 s; a 429 is asked again 3 times, then opened anyway', async () => {
+    server.host.set('https://cdn.test/f0', [{ status: 503, retryAfter: 60 }, { status: 206 }])
+    await start(answer([stream(0), stream(1)]))
+    await settle(9_900)
+    expect(view.open).toBe(null)
+    await settle(200)
+    expect(view.open?.index).toBe(0)
+    s.close()
+    server.host.set('https://cdn.test/f0', [{ status: 429, body: '{"retry_after":0}' }])
+    await start(answer([stream(0), stream(1)]))
+    await settle(6_100)
+    expect(view.open?.index).toBe(0)
+  })
+
   test('a host sending nothing: the next copy after its 8 s look and a 4 s plain ask', async () => {
     server.host.set('https://cdn.test/f0', ['silent'])
     await start(answer([stream(0), stream(1)]))
@@ -309,4 +344,74 @@ describe("a file's own audio tracks, as the Android TV", () => {
     s.setTracks(view.open!.attempt, listed)
     expect(s.lateCorrection(listed)).toBe(null)
   })
+})
+
+describe('a YouTube video YouTube won’t play', () => {
+  // The plugin's YouTube stream, as the server sends it: an id, no address.
+  const yt = (more: Partial<Stream> = {}) => ({ youtube: 'jQ8_1ruz9vg', addon: 'YouTube', filename: 'YouTube', resolution: '', hdr: [], size: 0, sizeExact: false,
+    cached: true, direct: true, languages: [], label: 'Dar-e-Nijaat Episode 34', key: 'yt1', verified: true, plugin: true, browser: true, ...more }) as unknown as Stream
+
+  test('not allowed embedded (150): failed once, its code in the report, plain words, no Keep trying', async () => {
+    await start(answer([yt()], { linksExpireAt: 0 }), 'series', 'tt43732092:1:34')
+    expect(view.open?.youtube).toBe('jQ8_1ruz9vg')
+    s.youTubeError(view.open!.attempt, 150)
+    await settle(60_000)
+    expect(server.failed).toEqual(["couldn't be opened (error 150)"])
+    expect(view.card).toBeNull()
+    expect(view.ended).toBe(M.YOUTUBE_REFUSED)
+    expect(view.open).toBeNull()
+  })
+
+  test('gone (100): its own words', async () => {
+    await start(answer([yt()], { linksExpireAt: 0 }))
+    s.youTubeError(view.open!.attempt, 100)
+    await settle(0)
+    expect(view.ended).toBe(M.YOUTUBE_GONE)
+  })
+
+  test('its player’s own error (5): a failure like any, Keep trying offered, each try its code', async () => {
+    await start(answer([yt()], { linksExpireAt: 0 }))
+    s.youTubeError(view.open!.attempt, 5)
+    await settle(0)
+    expect(view.card).toBe('keepTrying')
+    s.keepTrying()
+    await settle(0)
+    s.youTubeError(view.open!.attempt, 5)
+    await settle(0)
+    expect(server.failed).toEqual(["couldn't be opened (error 5)", "couldn't be opened (error 5)"])
+  })
+
+  test('the same error said again for an attempt already over: nothing more (no report, no reopen)', async () => {
+    await start(answer([yt()], { linksExpireAt: 0 }))
+    const a = view.open!.attempt
+    for (let i = 0; i < 10; i++) s.youTubeError(a, 150)
+    await settle(18_000)
+    expect(server.failed).toHaveLength(1)
+  })
+
+  test('another source left: tried next, the YouTube one not again', async () => {
+    await start(answer([yt(), stream(1)], { linksExpireAt: 0 }))
+    const first = view.open!
+    s.youTubeError(first.attempt, 101)
+    await settle(0)
+    expect(view.open?.index).toBe(1)
+    expect(view.ended).toBeNull()
+  })
+})
+
+describe('reconnecting asks the link afresh (fresh=1) from the second try', () => {
+  for (const direct of [false, true]) {
+    test(direct ? 'never for a direct link' : 'for a debrid one', async () => {
+      await start(answer([stream(0, { direct }), stream(1)]))
+      await plays()
+      for (let k = 0; k < 2; k++) {
+        s.error(view.open?.attempt ?? s.attemptNow(), 'dropped')
+        await settle(0)
+        if (view.open) await plays()
+      }
+      const again = server.asked.filter(l => /\/0(\?|$)/.test(l))
+      expect(again.length).toBeGreaterThanOrEqual(3)
+      expect(again.some(l => l.includes('fresh=1'))).toBe(!direct)
+    })
+  }
 })

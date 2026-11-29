@@ -9,7 +9,7 @@ import json
 import os
 import unittest
 from unittest import mock
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 os.environ.setdefault("TMDB_API_KEY", "test")
 os.environ.setdefault("SECRETS_KEY", "test-secret")
@@ -61,7 +61,7 @@ class Follow(unittest.TestCase):
         with self.open(redirect("https://debrid.example/f/1"), Answer(Content_Range="bytes 0-0/2400000", Content_Type="video/mp4")):
             with self.assertRaises(playlinks.Unavailable) as e:
                 playlinks._follow("https://addon.example/p/1")
-            self.assertNotIsInstance(e.exception, (playlinks.Busy, playlinks.Starting))
+            self.assertNotIsInstance(e.exception, playlinks.Busy)
         # A stream's playlist is small, and fine.
         with self.open(Answer(200, Content_Length="900", Content_Type="application/vnd.apple.mpegurl")):
             self.assertEqual(playlinks._follow("https://plugin.example/a.m3u8"), "https://plugin.example/a.m3u8")
@@ -74,20 +74,24 @@ class Follow(unittest.TestCase):
             playlinks._follow("https://addon.example/p/1")
         self.assertNotIsInstance(e.exception, playlinks.Busy)
 
-    def test_own_aiostreams_starting(self):
-        refused = URLError(ConnectionRefusedError())
-        with mock.patch.object(playlinks.own_aiostreams, "address", return_value=("localhost", 3000)), \
-                mock.patch.object(playlinks.time, "sleep"):
-            # Up after a few tries: the file.
-            with self.open(refused, refused, redirect("https://debrid.example/f/1"), FILM):
-                self.assertEqual(playlinks._follow("http://localhost:3000/api/p/1"), "https://debrid.example/f/1")
-            # Still down after the wait: "starting", not gone.
-            with mock.patch.object(playlinks, "STARTING_WAIT_S", 0), self.open(refused), self.assertRaises(playlinks.Starting):
-                playlinks._follow("http://localhost:3000/api/p/1")
-            # Someone else's server refusing is simply gone.
-            with self.open(refused), self.assertRaises(playlinks.Unavailable) as e:
+    def test_the_addon_refusing_isnt_the_file_gone(self):
+        # (The add-on's own 404 or 401: not this file gone; where it led answering 404 is.)
+        for code in (401, 404):
+            with self.open(HTTPError("x", code, "no", headers(), None)), self.assertRaises(playlinks.Unavailable) as e:
                 playlinks._follow("https://addon.example/p/1")
-            self.assertNotIsInstance(e.exception, playlinks.Starting)
+            self.assertNotIsInstance(e.exception, playlinks.Gone)
+        with self.open(redirect("https://files.example/f/1"), HTTPError("x", 404, "gone", headers(), None)), \
+                self.assertRaises(playlinks.Gone):
+            playlinks._follow("https://addon.example/p/1")
+
+    def test_the_addons_own_clips_are_read(self):
+        # (A redirect to its own /static/ clip says what's wrong; another host's of that name doesn't.)
+        with self.open(redirect("https://addon.example/static/downloading.mp4")), self.assertRaises(playlinks.Preparing):
+            playlinks._follow("https://addon.example/p/1")
+        with self.open(redirect("https://addon.example/static/no_matching_file.mp4")), self.assertRaises(playlinks.Gone):
+            playlinks._follow("https://addon.example/p/1")
+        with self.open(redirect("https://other.example/static/downloading.mp4"), FILM):
+            self.assertEqual(playlinks._follow("https://addon.example/p/1"), "https://other.example/static/downloading.mp4")
 
 
 class Resolve(unittest.TestCase):

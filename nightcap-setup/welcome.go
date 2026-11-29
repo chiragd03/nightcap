@@ -26,6 +26,7 @@ type welcome struct {
 	cursor  int
 	note    string   // a line under the choices ("Coming next: …")
 	saved   int      // how many servers are saved here
+	relays  int      // and watch party relays
 	tick    int      // the animation's frame
 	animGen int      // the animation's round (one left behind by another screen is let go)
 	newer   *release // a newer version of this tool, when there is one
@@ -54,7 +55,7 @@ func newWelcome() welcome {
 	return welcome{
 		spin:    s,
 		tools:   make([]*tool, len(checks)),
-		choices: []string{"Set up a new server", "Manage an existing server"},
+		choices: []string{"Set up a new server", "Manage an existing server", "Watch parties"},
 	}
 }
 
@@ -126,13 +127,22 @@ func (w welcome) View(width, height int) string {
 	if w.saved > 0 {
 		saved = count(w.saved, "server") + " saved here."
 	}
+	relays := "None yet."
+	if w.relays > 0 {
+		relays = count(w.relays, "relay") + " here."
+	}
 	cards := []struct{ title, desc, foot string }{
 		{"Set up a new server", "On this computer, on Kubernetes, on Google Cloud, or on another machine.", "About 5 minutes."},
 		{"Manage your servers", "See how they're doing, read their logs, update, stop or remove them.", saved},
+		{"Watch parties 🎉", "Relays that keep friends' TVs in step while you watch together.", relays},
 	}
 	side := colW >= 64
+	three := side && width >= 112 // (room for all three in a row, nearly their usual width)
 	cardW := colW
-	if side {
+	switch {
+	case three:
+		cardW = (min(width, 120) - 4) / 3
+	case side:
 		cardW = (colW - 2) / 2
 	}
 	card := func(i, h int) string {
@@ -145,9 +155,21 @@ func (w welcome) View(width, height int) string {
 	}
 	var menu string
 	if side {
-		// (Both as tall as the taller.)
-		h := max(lipgloss.Height(card(0, 0)), lipgloss.Height(card(1, 0))) - 2
-		menu = lipgloss.JoinHorizontal(lipgloss.Top, card(0, h), "  ", card(1, h))
+		// (All as tall as the tallest; three in a row when there's room, else the third under the two.)
+		h := max(lipgloss.Height(card(0, 0)), lipgloss.Height(card(1, 0)), lipgloss.Height(card(2, 0))) - 2 // (three in a row)
+		if three {
+			menu = lipgloss.JoinHorizontal(lipgloss.Top, card(0, h), "  ", card(1, h), "  ", card(2, h))
+		} else {
+			// (The two as ever; watch parties a slim bar under them, so nothing below is pushed off.)
+			h = max(lipgloss.Height(card(0, 0)), lipgloss.Height(card(1, 0))) - 2
+			border, t, mark := faint, plain.Bold(true), "  "
+			if w.cursor == 2 {
+				border, t, mark = gold, accentB, accentB.Render("▸ ")
+			}
+			bar := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(border).Padding(0, 1).Width(2 * cardW).
+				Render(mark + t.Render(cards[2].title) + muted.Render("   Friends' TVs in step  ·  "+relays))
+			menu = lipgloss.JoinVertical(lipgloss.Left, lipgloss.JoinHorizontal(lipgloss.Top, card(0, h), "  ", card(1, h)), bar)
+		}
 	} else {
 		// (A narrow window: a plain list.)
 		var rows []string

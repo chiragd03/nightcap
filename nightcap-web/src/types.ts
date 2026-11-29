@@ -92,6 +92,8 @@ export type Header = {
   rating?: number | null
   overview: string
   backdrop?: string | null
+  /** Its poster (a watch party's room shows it). */
+  poster?: string | null
   trailer?: string | null
   logo?: string | null
   notify?: boolean
@@ -118,6 +120,12 @@ export type Stream = {
   audio?: string | null
   source?: string | null
   size: number
+  /** The size is the file's own byte count (not a guess from its name). */
+  sizeExact?: boolean
+  /** How long it runs, as its server read it from the file (s; missing: not read). */
+  seconds?: number
+  /** Its torrent's id, when it has one (a watch party's match codes). */
+  infoHash?: string | null
   /** Ready to play at once on its debrid service; null when it didn't say. */
   cached: boolean | null
   direct: boolean
@@ -154,6 +162,9 @@ export type Stream = {
   /** Seen gone lately (last within its group), or recorded dead (tried after everything else). */
   seen?: boolean | 1
   dead?: boolean | 1
+  /** What the viewer wants, by the server's one rule (playable, the wanted audio language and quality): one
+   * that comes later is switched to when the one playing isn't (session.ts maybeSwitch). */
+  match?: boolean
 }
 
 export type Subtitle = { url: string; lang: string; language: string; release: string; addon: string }
@@ -186,6 +197,21 @@ export type Play = {
   titleSubtitles?: string | null
   /** When its playback links stop working (ms): renewed (play/renew) once they have. */
   linksExpireAt?: number
+  /** How many of the household's add-ons were still answering: asked again (again=linksToken) until none is. */
+  pending?: number
+  /** The play's links' token (the same for every answer of this play: the links keep their numbers). */
+  linksToken?: string | null
+  /** The profile's quality ("1080p"), or "best". */
+  quality?: string | null
+  /** A better version that comes this long after the first picture at most is switched to; not one whose
+   * length differs by more than switchLengthDiffMs. */
+  switchWithinMs?: number
+  switchLengthDiffMs?: number
+  /** A language picked in Audio that only other versions have: at most this many switches and checks, in
+   * this long, per pick. */
+  audioPickSwitches?: number
+  audioPickChecks?: number
+  audioPickMs?: number
 }
 
 /** A file that seems not to be this one (another episode's, or far from its length): never tried by

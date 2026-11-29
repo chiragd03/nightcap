@@ -17,6 +17,9 @@ import { wide } from '../images'
 import Problem from '../components/Problem'
 import { RowSkeleton } from '../components/RowView'
 import { errorWords, isOffline } from '../errors'
+import { useWatchTogether } from '../components/WatchTogether'
+import { useCanHost, usePartyNow } from '../party/lite'
+import { partyAudio } from '../pressed'
 
 // A title's page, an actor's, or a Browse tile's (as on the TV): the picture and details on
 // top, then seasons and episodes, cast and similar titles. The top follows the card under the
@@ -59,6 +62,12 @@ export default function TitlePage({ kind }: { kind: Kind }) {
   const [onTv, setOnTv] = useState<{ what: api.PlayWhat; name: string }>()
   const [trailer, setTrailer] = useState(false)
   const closeTrailer = useCallback(() => setTrailer(false), [])
+  // The watch party: "Watch together" where this server can start one (or this browser hosts one).
+  const partyNow = usePartyNow()
+  const canHost = useCanHost()
+  const together = useWatchTogether(notify)
+  const switchArmed = useRef<{ id: string; until: number }>(undefined)
+  const pointer = useRef<'Click' | 'Tap'>('Click')
   const key = JSON.stringify(params)
   // (Closed when the page becomes another title's: Back, or a similar title.)
   useEffect(() => setTrailer(false), [key])
@@ -161,6 +170,10 @@ export default function TitlePage({ kind }: { kind: Kind }) {
       }
     }
     if (titleType) actions.push(listAction())
+    // (Last, so nothing above it moves; only where this server can start parties, or hosting one now.)
+    if (canHost && partyTitle(card)) {
+      actions.push({ icon: 'nav_party', label: switching(partyTitle(card)!.id) ? 'Switch the party to this' : 'Watch together', run: () => watchTogether(card, false) })
+    }
     setMenu({ title: series ? card.name : h.name, subtitle: series ? card.episode : h.facts, actions })
   }
 
@@ -181,6 +194,44 @@ export default function TitlePage({ kind }: { kind: Kind }) {
 
   const onMenu = (fn: () => void) => (e: MouseEvent) => { e.preventDefault(); e.stopPropagation(); fn() }
 
+  // ---------- Watch together ----------
+
+  /** The party's title for a film, or for one episode of the show ("S5 E13  ·  Stress Relief"). */
+  function partyTitle(card: Card | undefined): { id: string; episode: string | null; n: string | null } | null {
+    if (!card || card.upcoming) return null
+    if (!series) return { id: h.id, episode: null, n: null }
+    const parts = card.id.split(':')
+    return parts.length === 3 ? { id: card.id, episode: `S${parts[1]} E${parts[2]}  ·  ${card.name}`, n: parts[2] } : null
+  }
+  /** The party this browser is in is playing this very title. */
+  const playingNow = (id: string) => partyNow.inParty && partyNow.open === id
+  /** Hosting a party with another title open: picking this one moves everyone. */
+  const switching = (id: string) => partyNow.inParty && partyNow.host && partyNow.open !== null && partyNow.open !== id
+  function watchTogether(card: Card, ask: boolean, how?: 'Click' | 'Tap' | 'Press') {
+    const t = partyTitle(card)
+    if (!t) return
+    // (Already playing in the party: its room, nothing restarted.)
+    if (playingNow(t.id)) return navigate('/party')
+    // (Moving a playing party: pressed twice on the same title, as ending it is.)
+    if (ask && switching(t.id)) {
+      const now = Date.now(), armed = switchArmed.current
+      if (!armed || now > armed.until || armed.id !== card.id) {
+        switchArmed.current = { id: card.id, until: now + 4_000 }
+        notify(`${how ?? 'Click'} again to switch everyone to this`)
+        return
+      }
+      switchArmed.current = undefined
+    }
+    const title: Record<string, unknown> = { kind: 'vod', id: t.id, type: h.type, name: h.name }
+    if (t.episode) title.episode = t.episode
+    if (h.backdrop) title.art = h.backdrop
+    if (h.poster) title.poster = h.poster
+    if (h.facts != null) title.facts = h.facts
+    // (This press is the party's: its sound may start now, inside it, as WebKit requires.)
+    partyAudio()
+    void together.go(title)
+  }
+
   // ---------- What Play starts ----------
 
   const watchCard = episodes.find(s => s.id === 'watch')?.items[0]
@@ -194,6 +245,12 @@ export default function TitlePage({ kind }: { kind: Kind }) {
   const playHref = current && !current.upcoming ? `/watch/${h.type}/${encodeURIComponent(current.id)}` : null
   // A film that isn't out yet: when it comes out, in Play's place; nothing to play, on the TV either.
   const notOut = h.type === 'movie' && !!watchCard?.upcoming
+  // "Watch together" acts on what Play would play: its words, or none (not out yet, playing in the party).
+  const togetherCard = series ? current ?? undefined : watchCard
+  const togetherTitle = canHost ? partyTitle(togetherCard) : null
+  const togetherLabel = !togetherTitle || playingNow(togetherTitle.id) ? null
+    : switching(togetherTitle.id) ? (series ? `Switch the party to E${togetherTitle.n}` : 'Switch the party to this')
+    : series ? `Watch E${togetherTitle.n} together` : 'Watch together'
 
   return (
     <div className="title-page">
@@ -205,6 +262,12 @@ export default function TitlePage({ kind }: { kind: Kind }) {
             <>
               {playHref && playLabel && <Link className="btn primary" to={playHref} state={{ art: h.backdrop }}><Icon name="play" size={18} /> {playLabel}</Link>}
               {notOut && <span className="title-soon">{watchCard?.aired ? `Comes out ${niceDate(watchCard.aired)}` : 'Not out yet'}</span>}
+              {togetherLabel && (
+                <button className="btn" onPointerDown={e => { pointer.current = e.pointerType === 'mouse' ? 'Click' : 'Tap' }}
+                  onClick={e => watchTogether(togetherCard!, true, e.detail === 0 ? 'Press' : pointer.current)}>
+                  <Icon name="nav_party" size={18} /> {togetherLabel}
+                </button>
+              )}
               {h.trailer && <button className="btn" onClick={() => setTrailer(true)}>Trailer</button>}
               {!notOut && <button className="btn" onClick={() => setOnTv({
                 what: api.titleToPlay(h.type as 'movie' | 'series', h.id, series ? current?.id : undefined),
@@ -271,6 +334,7 @@ export default function TitlePage({ kind }: { kind: Kind }) {
         )}
       </div>
       {menu && <Menu {...menu} onClose={() => setMenu(undefined)} />}
+      {together.sheet}
       {rating && <RatingCard title={h.name} mine={h.myRating ?? null} onPick={v => { setRating(false); rate(v) }} onClose={() => setRating(false)} />}
       {onTv && <PlayOnTv {...onTv} onClose={() => setOnTv(undefined)} />}
       {trailer && h.trailer && <Trailer id={h.trailer} name={h.name} onClose={closeTrailer} />}

@@ -2,8 +2,8 @@ import { describe, expect, test } from 'vitest'
 import { Progress } from './playback'
 import type { Session } from './session'
 
-// Only what Progress asks of the session: started, and no picks waiting.
-const session = { hasStarted: () => true, pickWaiting: () => false, picksToSend: () => ({}) } as unknown as Session
+// Only what Progress asks of the session: started, no picks waiting, and that a save is being made.
+const session = { hasStarted: () => true, pickWaiting: () => false, picksToSend: () => ({}), saving: () => {} } as unknown as Session
 
 describe('progress saves', () => {
   test('a place within the length is saved', () => {

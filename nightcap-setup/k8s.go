@@ -11,7 +11,7 @@ import (
 
 // Nightcap on Kubernetes: what's sent to the cluster (kubernetes.yaml), all named after the
 // server and labelled with it, in the namespace chosen. Postgres if it's made alongside (a
-// StatefulSet with its own volume; the server waits for it), AIOStreams if wanted, and the server,
+// StatefulSet with its own volume; the server waits for it), and the server,
 // which makes and updates its own tables when it starts.
 // The keys go in a Secret, sent from a file only you can read (secret.yaml).
 //
@@ -32,8 +32,8 @@ func q(s string) string {
 	return string(b)
 }
 
-func (b bundle) kubeNames() (db, aio, server, secret string) {
-	return b.slug + "-db", b.slug + "-aiostreams", b.slug + "-server", b.slug + "-env"
+func (b bundle) kubeNames() (db, server, secret string) {
+	return b.slug + "-db", b.slug + "-server", b.slug + "-env"
 }
 
 // kubeSelector picks this server's parts: its instance label and Nightcap's (a Helm release with
@@ -44,15 +44,13 @@ func kubeSelector(slug string) string {
 
 // kubeObjects are every object the tool makes for a server, by kind and name (taken away by name).
 func kubeObjects(slug string) []string {
-	return []string{"deployment/" + slug + "-server", "deployment/" + slug + "-aiostreams", "statefulset/" + slug + "-db",
-		"service/" + slug + "-server", "service/" + slug + "-aiostreams", "service/" + slug + "-db",
-		"secret/" + slug + "-env", "persistentvolumeclaim/" + slug + "-aiostreams-data", "persistentvolumeclaim/data-" + slug + "-db-0"}
+	return []string{"deployment/" + slug + "-server", "statefulset/" + slug + "-db", "service/" + slug + "-server", "service/" + slug + "-db",
+		"secret/" + slug + "-env", "persistentvolumeclaim/data-" + slug + "-db-0"}
 }
 
-// kubeEnv is the server's settings on the cluster: the database and AIOStreams by their Service
-// names, and (at home) the port it's advertised on, as TVs reach it.
+// kubeEnv is the server's settings on the cluster: the database by its Service name, and (at home) the port it's advertised on, as TVs reach it.
 func (b bundle) kubeEnv() [][2]string {
-	dbName, _, _, _ := b.kubeNames()
+	dbName, _, _ := b.kubeNames()
 	var env [][2]string
 	for _, kv := range b.serverEnv() {
 		switch kv[0] {
@@ -71,7 +69,7 @@ func (b bundle) kubeEnv() [][2]string {
 
 // kubeSecret is the Secret with the server's settings and keys, and what the others need.
 func (b bundle) kubeSecret() string {
-	_, _, _, secretName := b.kubeNames()
+	_, _, secretName := b.kubeNames()
 	k := b.plan.kube
 	var s strings.Builder
 	fmt.Fprintf(&s, "# The %s server's keys. Made by nightcap-setup: keep it private.\n", b.plan.settings.name)
@@ -83,19 +81,11 @@ func (b bundle) kubeSecret() string {
 	if d := b.plan.db.docker; d != nil {
 		fmt.Fprintf(&s, "  DB_PASSWORD: %s\n", q(d.password))
 	}
-	if b.plan.keys.ownAIO {
-		fmt.Fprintf(&s, "  AIOSTREAMS_SECRET_KEY: %s\n", q(b.aioKey))
-		for _, kv := range b.composeEnv() {
-			if strings.HasPrefix(kv[0], "AIOSTREAMS_TMDB_") {
-				fmt.Fprintf(&s, "  %s: %s\n", kv[0], q(kv[1]))
-			}
-		}
-	}
 	return s.String()
 }
 
 func (b bundle) kubernetes() string {
-	dbSvc, aioName, serverName, secretName := b.kubeNames()
+	dbSvc, serverName, secretName := b.kubeNames()
 	k := b.plan.kube
 	var s strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&s, format+"\n", a...) }
@@ -156,44 +146,6 @@ func (b bundle) kubernetes() string {
 		w("spec:")
 		w("  selector: {app.kubernetes.io/instance: %s, app.kubernetes.io/component: db}", b.slug)
 		w("  ports: [{port: 5432, targetPort: 5432}]")
-	}
-	if b.plan.keys.ownAIO {
-		w("---")
-		w("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: %s-data\n  namespace: %s", aioName, k.namespace)
-		labels("aiostreams")
-		w("spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 2Gi}}}")
-		w("---")
-		w("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s", aioName, k.namespace)
-		labels("aiostreams")
-		w("spec:\n  replicas: 1\n  strategy: {type: Recreate}\n  selector:")
-		selector("    ", "aiostreams")
-		w("  template:")
-		podLabels("aiostreams")
-		w("    spec:")
-		w("      containers:")
-		w("        - name: aiostreams")
-		w("          image: %s", aioImage)
-		w("          env:")
-		w("            - {name: PORT, value: \"3000\"}")
-		w("            - {name: BASE_URL, value: %s}", q("http://"+aioName+":3000"))
-		fromSecret("            ", "SECRET_KEY", "AIOSTREAMS_SECRET_KEY")
-		for _, kv := range b.composeEnv() {
-			if strings.HasPrefix(kv[0], "AIOSTREAMS_TMDB_") {
-				fromSecret("            ", strings.TrimPrefix(kv[0], "AIOSTREAMS_"), kv[0])
-			}
-		}
-		for _, kv := range [][2]string{{"PROVIDE_STREAM_DATA", "true"}, {"REGEX_FILTER_ACCESS", "all"}, {"SEL_SYNC_ACCESS", "all"}, {"MAX_ADDONS", "30"}, {"ANIME_DB_LEVEL_OF_DETAIL", "required"}} {
-			w("            - {name: %s, value: %s}", kv[0], q(kv[1]))
-		}
-		w("          ports: [{containerPort: 3000}]")
-		w("          volumeMounts: [{name: data, mountPath: /app/data}]")
-		w("      volumes: [{name: data, persistentVolumeClaim: {claimName: %s-data}}]", aioName)
-		w("---")
-		w("apiVersion: v1\nkind: Service\nmetadata:\n  name: %s\n  namespace: %s", aioName, k.namespace)
-		labels("aiostreams")
-		w("spec:")
-		w("  selector: {app.kubernetes.io/instance: %s, app.kubernetes.io/component: aiostreams}", b.slug)
-		w("  ports: [{port: 3000, targetPort: 3000}]")
 	}
 	w("---")
 	w("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s", serverName, k.namespace)

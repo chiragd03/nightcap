@@ -110,6 +110,9 @@ object Live {
     /** No Live TV on this server (one older than it): the page says so. */
     class NotOnServer : Exception()
 
+    /** The channel isn't on any more: it ended, or a list read again changed it. */
+    class Gone : Exception()
+
     private fun get(path: String): JSONObject =
         Feed.http.newCall(Request.Builder().url(Server.url + path).build()).execute().use { r ->
             if (r.code == 404 && path.startsWith("/livetv/page")) throw NotOnServer()
@@ -162,8 +165,10 @@ object Live {
     /** The channels hidden because they didn't play. */
     fun hidden(): List<Channel> = Channel.list(get("/livetv/hidden.json").optJSONArray("channels"))
 
-    fun play(id: String): LivePlay {
-        val o = Feed.slow.newCall(Request.Builder().url("${Server.url}/livetv/play/$id.json").build()).execute().use { r ->
+    /** [preview]: for the page's muted preview (the server doesn't read the channel's list again first). */
+    fun play(id: String, preview: Boolean = false): LivePlay {
+        val o = Feed.slow.newCall(Request.Builder().url("${Server.url}/livetv/play/$id.json" + if (preview) "?preview=true" else "").build()).execute().use { r ->
+            if (r.code == 404) throw Gone()
             check(r.isSuccessful) { "HTTP ${r.code}" }
             JSONObject(r.body!!.string())
         }

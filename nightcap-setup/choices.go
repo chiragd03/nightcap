@@ -83,6 +83,9 @@ func (c choices) view(width int) string {
 			rows = append(rows, bar+title)
 			continue
 		}
+		if o.group != "" && (i == 0 || c.opts[i-1].group != o.group) { // (a heading over a group)
+			rows = append(rows, "  "+muted.Render(strings.ToUpper(o.group)))
+		}
 		lines := []string{title}
 		main, extra, _ := strings.Cut(desc, "\n")
 		if main != "" {

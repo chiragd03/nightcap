@@ -51,6 +51,12 @@
 .st-tabs button.on { background: var(--text); color: var(--ink); }
 /* Lock admin again, beside the Household tab once it's unlocked. */
 .st-tabs .st-lock { color: var(--lamp); }
+/* Unlocked by the owner key: a quiet lamp-coloured mark the same height as the tabs, a dot before it. */
+.st-tabs .st-owner {
+  display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px 0 12px;
+  color: var(--lamp); font-weight: 650; font-size: 13px; white-space: nowrap; cursor: default;
+}
+.st-tabs .st-owner::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--lamp); box-shadow: 0 0 8px var(--lamp); }
 
 .st-stage {
   position: relative;
@@ -502,6 +508,7 @@ html:has(.pn-scrim), body:has(.pn-scrim) { overflow: hidden; }
   .st-card.wide-desk { grid-column: auto; }
   .st-card { padding: 16px; border-radius: 22px; }
   .st-badge { top: 11px; right: 16px; }
+  /* (A narrow card: the disc smaller, and the label kept clear of it, wrapping if it must.) */
   /* Just the house on phones, a round button as tall as the tabs. */
   .st-server { width: 42px; padding: 0; justify-content: center; }
   .st-server span { display: none; }
@@ -707,6 +714,7 @@ html:has(.pn-scrim), body:has(.pn-scrim) { overflow: hidden; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  padding-bottom: 0.1em;
 }
 .dv-text small { color: rgba(238, 241, 247, 0.82); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dv-bar { position: absolute; z-index: 1; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(238, 241, 247, 0.16); }
@@ -850,3 +858,30 @@ html:has(.pn-scrim), body:has(.pn-scrim) { overflow: hidden; }
 .pn-price { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .pn-price .pn-input { flex: 1 1 90px; min-width: 0; }
 .pn-check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; }
+
+/* Watch parties: a card like the others, with a 🎉 in a glowing party-coloured disc top right (placed
+   on the card, not its body). The disc grows and shrinks with the card (--disc), and the label and the
+   big line keep clear of it, so nothing runs into it on any width. */
+.st-party { container-type: inline-size; --disc: clamp(28px, 17cqi, 44px); }
+.st-party .st-body { position: static; }
+.st-party .st-label,
+.st-party .st-big { padding-right: calc(var(--disc) + 6px); }
+/* (Its big line shrinks a little with a narrow card, so "Add a relay" stays whole beside the disc.) */
+.st-party .st-big { font-size: clamp(15px, calc((100cqi - var(--disc) - 6px) / 5.8), 28px); }
+/* (Phones: the cards are taller, the big line sits below the disc, so it keeps the phone's own size.) */
+@media (max-width: 700px) { .st-party .st-big { padding-right: 0; font-size: 22px; } }
+.st-party-icon {
+  position: absolute;
+  top: clamp(10px, 5cqi, 14px);
+  right: clamp(10px, 6cqi, 16px);
+  display: grid;
+  place-items: center;
+  width: var(--disc);
+  height: var(--disc);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.28), rgba(236, 72, 153, 0.35) 60%, rgba(139, 92, 246, 0.3));
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18), 0 6px 22px rgba(236, 72, 153, 0.45);
+  font-size: calc(var(--disc) / 2);
+  line-height: 1;
+}
+

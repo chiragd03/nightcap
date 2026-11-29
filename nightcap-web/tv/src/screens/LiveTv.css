@@ -196,3 +196,6 @@
 .lp-stage-eyebrow { color: var(--lamp); font-size: 9rem; font-weight: 700; letter-spacing: 0.2em; text-transform: uppercase; }
 .lp-stage-title { max-width: 640rem; margin-top: 6rem; color: var(--text); font: 800 40rem/1 'Big Shoulders', sans-serif; text-transform: uppercase; text-shadow: 0 0 10rem rgba(0, 0, 0, 0.6); }
 .lp-stage-sub { margin-top: 10rem; color: #a9b2c3; font-size: 11rem; }
+
+/* A count on a button's disc (Party: how many are in it). */
+.lp-badge { position: absolute; top: -2rem; right: -4rem; display: flex; align-items: center; justify-content: center; min-width: 18rem; height: 18rem; padding: 0 5rem; box-sizing: border-box; border-radius: 9rem; background: var(--lamp); color: #1a1206; font-size: 10rem; font-weight: 800; }

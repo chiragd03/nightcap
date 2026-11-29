@@ -58,7 +58,7 @@ func TestSetupIsSaved(t *testing.T) {
 	m := toKeysScreen(t, "docker", true)
 	m = press(m, "k", "enter")
 	m, _ = m.Update(tmdbChecked{key: "k", ok: true})
-	m = press(m, "enter", "enter", "enter") // the stream finder, the name, the country
+	m = press(m, "enter", "enter") // the name, the country
 	a := m.(app)
 	if a.reviewD == nil {
 		t.Fatal("Review didn't work out the server's name and folder")

@@ -1,0 +1,94 @@
+# A watch party relay at home on k3s (see PROTOCOL.md): the relay, with Cloudflare's tunnel beside it
+# in the same pod for parties with friends outside the home.
+#   1. Build and load the image:  docker build -t nightcap-party-relay:local . &&
+#        docker save nightcap-party-relay:local | sudo k3s ctr images import -
+#   2. The servers' keys (PARTY_HOST_KEYS: keyId:secret[,keyId:secret], written by the setup; the same key
+#      on your Nightcap server), as a Secret, never in this file:
+#        kubectl create namespace nightcap-party
+#        kubectl -n nightcap-party create secret generic party-host-keys --from-file=keys=./party-host-keys
+#   3. Put the setup's relay id (and a name) below, then:  kubectl apply -f k3s.yaml
+#   4. kubectl -n nightcap-party logs deploy/party-relay -c tunnel   (its public https address)
+#
+# Two ports, so who's calling is never taken on someone's word:
+# - 8787, the home network's: a hostPort on the node (http://<the node's IP>:8787), so the relay sees each
+#   device's own address and counts it by that. (Not a LoadBalancer Service: k3s's built-in one hands
+#   the relay every caller from its own pod's address, and the whole home would share one set of
+#   limits.) The node's port 8787 must be free; one relay per node.
+# - 8788, the tunnel's: the relay listens on it on 127.0.0.1 only, inside the pod, where the tunnel
+#   container reaches it; no Service or Ingress points at it. There the relay believes the
+#   CF-Connecting-IP header the tunnel adds.
+#
+# The tunnel as written is a free quick tunnel: no Cloudflare account, but its address
+# (https://<words>.trycloudflare.com) changes every time the pod starts, which ends the parties on it and
+# means sharing the new address again. For an address that stays, use a named tunnel: create it in
+# Cloudflare's dashboard with its public hostname pointing at http://127.0.0.1:8788, put its token in a
+# Secret (kubectl -n nightcap-party create secret generic party-tunnel --from-literal=token=<token>) and
+# swap the tunnel's args and env for the ones in the comments. No tunnel at all (home network only): take
+# the tunnel container out.
+#
+# One replica only: rooms and codes live in the relay's memory (a restart ends the parties on it).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: party-relay
+  namespace: nightcap-party
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: party-relay
+  template:
+    metadata:
+      labels:
+        app: party-relay
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        # (The keys' file is readable by this group: the relay's user.)
+        fsGroup: 1000
+      containers:
+        - name: relay
+          image: nightcap-party-relay:local
+          imagePullPolicy: Never
+          ports:
+            - name: home
+              containerPort: 8787
+              hostPort: 8787
+          env:
+            - { name: PORT, value: "8787" }
+            - { name: TUNNEL_PORT, value: "8788" }
+            # (Inside the pod only: the tunnel container reaches it on localhost.)
+            - { name: TUNNEL_HOST, value: "127.0.0.1" }
+            - { name: PARTY_HOST_KEYS_FILE, value: /keys/keys }
+            # This relay's id from the setup, and its name (shown to people choosing a relay: not your full
+            # name; up to 30 characters).
+            - { name: PARTY_RELAY_ID, value: "" }
+            - { name: PARTY_NAME, value: "" }
+            # The rooms' limits (see PROTOCOL.md), e.g. - { name: PARTY_MAX_HOURS, value: "8" }
+          volumeMounts:
+            - { name: keys, mountPath: /keys, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /health, port: home }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+        - name: tunnel
+          image: cloudflare/cloudflared:2026.10.0@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07
+          args: ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8788"]
+          # A named tunnel instead (its address stays):
+          # args: ["tunnel", "--no-autoupdate", "run"]
+          # env:
+          #   - name: TUNNEL_TOKEN
+          #     valueFrom: { secretKeyRef: { name: party-tunnel, key: token } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+      volumes:
+        - name: keys
+          secret:
+            secretName: party-host-keys
+            defaultMode: 0440

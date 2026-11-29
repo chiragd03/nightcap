@@ -43,15 +43,9 @@ func removeServer(s savedServer) error {
 	return err
 }
 
-// removeServerNoting removes a server, and says what it kept on purpose ("" if nothing). A database
-// it keeps loses the owner's household setup put in from here, once it's gone.
+// removeServerNoting removes a server, and says what it kept on purpose ("" if nothing).
 func removeServerNoting(s savedServer) (string, error) {
-	forget := forgetOwnAIO(s) // (worked out first: its files go with it)
-	kept, err := removeServerParts(s)
-	if err == nil && forget != nil {
-		forget()
-	}
-	return kept, err
+	return removeServerParts(s)
 }
 
 func removeServerParts(s savedServer) (string, error) {
@@ -218,8 +212,6 @@ func (r removeScreen) View(width int) string {
 	switch {
 	case r.s.Where == "files":
 		b.WriteString(note(width, accent.Render("⚠ "), "The copy on the other machine keeps running. Stop it there.") + "\n\n")
-	case r.s.Where == "cloudrun":
-		b.WriteString(note(width, good.Render("✓ "), "Its database is yours, so it stays (with the stream finder's user in it, "+aioRole(r.s.Slug)+").") + "\n\n")
 	case !r.ownDB:
 		b.WriteString(note(width, good.Render("✓ "), "Its database is yours, so it stays.") + "\n\n")
 	}
