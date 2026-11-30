@@ -1,0 +1,53 @@
+# The watch party relay on Cloudflare (relay/worker.ts). Free plan: SQLite-backed Durable Objects.
+# Try it locally (no Cloudflare account needed):  npx wrangler dev --config wrangler.relay.toml
+#   (add --var PARTY_HOST_KEYS:<keyId>:<secret> --var PARTY_RELAY_ID:<id> to make rooms)
+# Put it on your own account:                      npx wrangler deploy --config wrangler.relay.toml
+# The servers' keys are a secret, never a var here (the setup sets it, and the same key on the server):
+#                                                  npx wrangler secret put PARTY_HOST_KEYS --config wrangler.relay.toml
+#   its value: keyId:secret[,keyId:secret] (secret: base64url, at least 32 bytes); without it no room is made.
+name = "nightcap-party-relay"
+main = "relay/worker.ts"
+compatibility_date = "2025-10-01"
+# (The relay answers a TV's close itself, in webSocketClose.)
+workers_dev = true
+
+[vars]
+# What /v1/info says: this relay's id (random, written by the setup into the relay and the server; tickets
+# must name it: letters, digits, _ and -, up to 64) and its name (shown to people choosing a relay: not
+# your full name; up to 30 characters).
+PARTY_RELAY_ID = ""
+PARTY_NAME = ""
+# The rooms' limits (see PROTOCOL.md): whole numbers, as text. Missing or empty: the default (as here);
+# anything else out of range: every request is answered 503 (the log says which setting) until it's put right.
+PARTY_MAX_PEOPLE = "10"          # people per room, the host included (2 to 10)
+PARTY_MAX_HOURS = "6"            # a room ends this long after it was made (1 to 24)
+PARTY_MAX_HOURS_LIVE = "12"      # the same on a live channel (1 to 24)
+PARTY_EMPTY_END_MINUTES = "30"   # and this long after the last TV disconnects
+PARTY_AWAY_DROP_MINUTES = "30"   # a member away this long is dropped (the host: the party ends)
+PARTY_UNUSED_END_MINUTES = "2"   # a room nobody said hello in ends this soon
+PARTIES_PER_HOUR = "10"          # rooms one account may make an hour, and one address
+PARTIES_PER_HOUR_PER_KEY = "200" # rooms one server key (all its households) may make an hour
+PARTY_MAX_COMMANDS = "6000"      # the host's commands per room (then the room ends)
+PARTY_MAX_STATUSES = "1000"      # each member's status messages per room (more are refused)
+PARTY_WRONG_CODES_PER_HOUR = "1000" # wrong codes from everyone an hour before the relay turns strict
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "PartyRoom"
+
+[[durable_objects.bindings]]
+name = "LIMITS"
+class_name = "Limits"
+
+# Every room's code, and the count of wrong codes: one object for the relay.
+[[durable_objects.bindings]]
+name = "CODES"
+class_name = "Codes"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PartyRoom", "Limits"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Codes"]

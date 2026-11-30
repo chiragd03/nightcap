@@ -40,7 +40,7 @@ func TestRelayScreens(t *testing.T) {
 		t.Fatalf("where:\n%s", v)
 	}
 	a := m.(app)
-	a.relay.list.cursor = 2 // On another machine: no address asked, only its name
+	a.relay.list.cursor = 3 // On another machine: no address asked, only its name
 	m = press(a, "enter")
 	if v := viewOf(m); !strings.Contains(v, "Name it") || !strings.Contains(v, "Home relay") {
 		t.Fatalf("name:\n%s", v)

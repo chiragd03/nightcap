@@ -17,14 +17,14 @@ import (
 
 // Watch party relays are their own thing in Manage: one relay can serve several Nightcap servers,
 // each with its own key and its own connection code (pasted on that server's owner page). A relay
-// runs on this computer's Docker, on a Kubernetes cluster, or on another machine (from a folder of
-// its files). Its keys are read only as it starts: adding or taking out a server restarts it.
+// runs on this computer's Docker, on a Kubernetes cluster, on Cloudflare (cloudflare.go), or on
+// another machine (from a folder of its files). Its keys are read only as it starts: adding or taking out a server restarts it.
 
 // savedRelay is a relay made here. Its keys' secrets are only in its folder.
 type savedRelay struct {
 	Name          string     `json:"name"`
 	Slug          string     `json:"slug"`
-	Where         string     `json:"where"` // docker, kubernetes or elsewhere
+	Where         string     `json:"where"` // docker, kubernetes, cloudflare or elsewhere
 	Dir           string     `json:"dir"`   // its folder (its compose file and keys file)
 	URL           string     `json:"url"`   // the address TVs reach it at
 	RelayID       string     `json:"relayId"`
@@ -34,6 +34,8 @@ type savedRelay struct {
 	Namespace     string     `json:"namespace,omitempty"`
 	Node          string     `json:"node,omitempty"`
 	MadeNamespace bool       `json:"madeNamespace,omitempty"`
+	Account       string     `json:"account,omitempty"` // on Cloudflare: its account, and its Worker
+	Worker        string     `json:"worker,omitempty"`
 	Status        string     `json:"status,omitempty"` // settingUp until it's running
 	Keys          []relayKey `json:"keys,omitempty"`
 	Created       time.Time  `json:"created"`
@@ -212,10 +214,14 @@ func relayImage(r savedRelay) string {
 	return partyImage
 }
 
-// outdated is whether the relay runs an older image than this tool's (servers may refuse it). Another
+// outdated is whether the relay runs an older relay than this tool's (servers may refuse it). Another
 // machine's isn't known: its compose.yaml is the owner's.
 func (r savedRelay) outdated() bool {
-	return r.Where != "elsewhere" && r.Status != settingUp && r.Image != "" && r.Image != partyImage
+	newest := partyImage
+	if r.Where == "cloudflare" {
+		newest = workerVersion()
+	}
+	return r.Where != "elsewhere" && r.Status != settingUp && r.Image != "" && r.Image != newest
 }
 
 // partyVersion is the newest relay's version (1.0.1).
@@ -294,22 +300,29 @@ func localDocker() bool {
 
 // partyInfo asks a relay who it is (GET /v1/info, never redirected): its relay id.
 func partyInfo(url string) (string, error) {
+	id, _, err := partyInfoNamed(url)
+	return id, err
+}
+
+// partyInfoNamed is partyInfo with the name the relay shows.
+func partyInfoNamed(url string) (string, string, error) {
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Get(strings.TrimRight(url, "/") + "/v1/info")
 	if err != nil {
-		return "", errors.New("it doesn't answer at " + url)
+		return "", "", errors.New("it doesn't answer at " + url)
 	}
 	defer resp.Body.Close()
 	var info struct {
 		Proto   int     `json:"proto"`
+		Name    string  `json:"name"`
 		RelayID *string `json:"relayId"`
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(data, &info) != nil || info.Proto != 1 {
-		return "", errors.New("something answers at " + url + ", but not a party relay")
+		return "", "", errors.New("something answers at " + url + ", but not a party relay")
 	}
 	if info.RelayID == nil {
-		return "", errors.New("the relay isn't set up yet (it has no relay id)")
+		return "", "", errors.New("the relay isn't set up yet (it has no relay id)")
 	}
-	return *info.RelayID, nil
+	return *info.RelayID, info.Name, nil
 }

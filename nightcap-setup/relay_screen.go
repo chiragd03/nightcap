@@ -34,6 +34,7 @@ const (
 	rsKey
 	rsPickKey
 	rsConfirm
+	rsAccount
 )
 
 type relayScreen struct {
@@ -74,7 +75,7 @@ func (s *relayScreen) toList(note string) {
 	for _, r := range list {
 		s.list.opts = append(s.list.opts, option{value: "relay:" + r.Dir, title: "🎉 " + r.Name, desc: relayLine(r, relayState(r))})
 	}
-	s.list.opts = append(s.list.opts, option{value: "+relay", title: "Add a relay", desc: "On this computer, on Kubernetes, or on another machine."})
+	s.list.opts = append(s.list.opts, option{value: "+relay", title: "Add a relay", desc: "On Cloudflare (free), on this computer, on Kubernetes, or on another machine."})
 	s.list.cursor = min(cursor, len(s.list.opts)-1)
 }
 
@@ -110,20 +111,26 @@ func newRelayAdd() relayScreen {
 
 func (s *relayScreen) toWhere() {
 	s.stage = rsWhere
-	here := option{value: "docker", title: "On this computer", badge: "Recommended", desc: "In Docker. Free. For TVs on your home network."}
+	// (Cloudflare first: a party is mostly with friends elsewhere, and a relay at home reaches only the
+	// TVs in it.)
+	cloud := option{value: "cloudflare", title: "On Cloudflare", badge: "Recommended", desc: "Free, always on, for friends anywhere. You sign in to Cloudflare."}
+	if !hasTool("npx") {
+		cloud.why, cloud.badge = "Needs Node.js (nodejs.org): Cloudflare's tool runs on it.", ""
+	}
+	here := option{value: "docker", title: "On this computer", desc: "In Docker. Free. For TVs on your home network only."}
 	switch {
 	case !hasTool("docker"):
-		here.why, here.badge = "Docker isn't on this computer.", ""
+		here.why = "Docker isn't on this computer."
 	case !localDocker():
-		here.why, here.badge = "Docker isn't on this computer (DOCKER_HOST).", ""
+		here.why = "Docker isn't on this computer (DOCKER_HOST)."
 	case len(homeAddresses()) == 0:
-		here.why, here.badge = "This computer isn't on a home network.", ""
+		here.why = "This computer isn't on a home network."
 	}
 	kube := option{value: "kubernetes", title: "On Kubernetes", desc: "On your cluster, on one of its computers."}
 	if !hasTool("kubectl") {
 		kube.why = "kubectl isn't on this computer."
 	}
-	s.list = choices{opts: []option{here, kube,
+	s.list = choices{opts: []option{cloud, here, kube,
 		{value: "elsewhere", title: "On another machine", desc: "Get its files, and run it there yourself."}}}
 	s.list.usable()
 }
@@ -143,17 +150,26 @@ func (s *relayScreen) toOne(note string) {
 	s.state = relayState(s.r)
 	var opts []option
 	noAddr := s.r.URL == ""
+	if s.r.Where == "cloudflare" && s.r.Status == settingUp { // (nothing else works on it until it's made)
+		s.list = choices{opts: []option{{value: "finish", title: "Finish making it", desc: "On Cloudflare, with its keys."},
+			{value: "remove", title: "Remove the relay", desc: "Delete it."}}}
+		return
+	}
 	if s.r.Where == "elsewhere" && noAddr {
 		opts = append(opts, option{value: "address", title: "Set its address", desc: "Where TVs reach it, once it runs: its codes need it."})
 	}
-	if s.r.Where == "docker" && !noAddr {
+	if s.r.Where == "docker" && strings.HasPrefix(s.r.URL, "http://") { // (an https:// one is the owner's: kept)
 		host := strings.TrimPrefix(s.r.URL, "http://")
 		if i := strings.LastIndex(host, ":"); i > 0 && !stillHere(host[:i]) {
 			opts = append(opts, option{value: "fix", title: "Fix its address", desc: "This computer's changed: new codes to paste."})
 		}
 	}
 	if s.r.outdated() {
-		opts = append(opts, option{value: "update", title: "Update it", badge: "New", desc: "To relay " + partyVersion() + ", which servers need (a restart: parties going on end)."})
+		to := "To relay " + partyVersion()
+		if s.r.Where == "cloudflare" {
+			to = "To the newest relay"
+		}
+		opts = append(opts, option{value: "update", title: "Update it", badge: "New", desc: to + ", which servers need (a restart: parties going on end)."})
 	}
 	copyCode := option{value: "copy", title: "Copy a code", desc: "To paste on a server's owner page: that server uses this relay."}
 	if noAddr {
@@ -167,7 +183,7 @@ func (s *relayScreen) toOne(note string) {
 		showCode.why = copyCode.why
 	}
 	opts = append(opts, copyCode, showCode, option{value: "add", title: "Add a key", desc: "For one more server (a restart: parties going on end)."})
-	if s.r.Where != "elsewhere" && s.r.Status != settingUp && s.state != "running" {
+	if (s.r.Where == "docker" || s.r.Where == "kubernetes") && s.r.Status != settingUp && s.state != "running" {
 		opts = append(opts, option{value: "start", title: "Start it", desc: "Bring it back."})
 	}
 	if len(s.r.Keys) > 0 {
@@ -177,8 +193,8 @@ func (s *relayScreen) toOne(note string) {
 		opts = append(opts, option{value: "renamekey", title: "Rename a key", desc: "Say whose it is, e.g. Home server."})
 	}
 	opts = append(opts, option{value: "rename", title: "Rename it", desc: "What TVs show choosing a relay."})
-	if s.r.Where == "elsewhere" && !noAddr {
-		opts = append(opts, option{value: "address", title: "Change its address", desc: "New codes to paste."})
+	if !noAddr && s.r.Status != settingUp {
+		opts = append(opts, option{value: "address", title: "Change its address", desc: "Behind a tunnel or proxy, for friends far away: its https:// address. New codes to paste."})
 	}
 	opts = append(opts, option{value: "remove", title: "Remove the relay", desc: "Stop it and delete it."})
 	cursor := s.list.cursor
@@ -243,6 +259,14 @@ func relayState(r savedRelay) string {
 		}
 		if strings.TrimSpace(out) == "" {
 			return "stopped"
+		}
+		return "running"
+	case "cloudflare":
+		if r.URL == "" {
+			return "not made"
+		}
+		if id, err := partyInfo(r.URL); err != nil || id != r.RelayID {
+			return "not answering"
 		}
 		return "running"
 	case "kubernetes":
@@ -319,6 +343,14 @@ func (s *relayScreen) update(msg tea.Msg) (tea.Cmd, bool) {
 		s.ended = true
 		s.r = freshRelay(s.op.r)
 		switch {
+		case msg.end && s.op.what == "signin":
+			if len(s.op.accounts) == 1 {
+				return s.choose("acct:" + s.op.accounts[0].ID), false
+			}
+			s.stage, s.list = rsAccount, choices{}
+			for _, a := range s.op.accounts {
+				s.list.opts = append(s.list.opts, option{value: "acct:" + a.ID, title: orDefault(a.Name, a.ID)})
+			}
 		case !msg.end:
 			s.list = choices{opts: []option{{value: "again", title: "Try again"}, {value: "back", title: "Go back"}}}
 		case s.op.what == "remove":
@@ -337,6 +369,11 @@ func (s *relayScreen) update(msg tea.Msg) (tea.Cmd, bool) {
 			s.toOne("Taken out.")
 		case s.op.what == "update":
 			s.toOne("Updated. Its codes are the same: paste one again where a server refused it.")
+		case s.op.what == "address":
+			s.toOne("New codes to paste: copy a code to each server's owner page.")
+			if s.op.warn != "" {
+				s.note = s.op.warn + " " + s.note
+			}
 		case s.op.what == "rename":
 			s.toOne("Renamed. Its codes show the new name: paste them again to show it on TVs.")
 		default:
@@ -387,7 +424,7 @@ func (s *relayScreen) keyPress(msg tea.KeyMsg) (tea.Cmd, bool) {
 			s.toList("")
 		case s.stage == rsPickKey:
 			s.toOne("")
-		case s.adding && (s.stage == rsIP || s.stage == rsNode):
+		case s.adding && (s.stage == rsIP || s.stage == rsNode || s.stage == rsAccount):
 			s.toWhere()
 		case s.adding:
 			return nil, true
@@ -526,6 +563,13 @@ func (s *relayScreen) choose(v string) tea.Cmd {
 		s.toField(rsNamespace, "Namespace", "nightcap")
 		s.field.input.SetValue("nightcap")
 		s.field.input.CursorEnd()
+	case v == "cloudflare": // (signed in first: its account is asked, if there's more than one)
+		s.r = newRelay("cloudflare")
+		return s.run(&relayOp{what: "signin", r: s.r})
+	case strings.HasPrefix(v, "acct:"):
+		s.r.Account = strings.TrimPrefix(v, "acct:")
+		s.pending = &relayOp{what: "add", r: s.r}
+		return s.withKey("Key 1")
 	case v == "elsewhere": // (no address asked: it's set later, once it's known)
 		s.r = newRelay("elsewhere")
 		s.pending = &relayOp{what: "add", r: s.r}
@@ -579,6 +623,8 @@ func (s *relayScreen) choose(v string) tea.Cmd {
 		return s.run(&relayOp{what: "start", r: s.r})
 	case v == "update":
 		return s.run(&relayOp{what: "update", r: s.r})
+	case v == "finish":
+		return s.run(&relayOp{what: "add", r: s.r})
 	case v == "fix":
 		ips := homeAddresses()
 		if len(ips) == 0 {
@@ -659,6 +705,9 @@ func (s relayScreen) View(width int) string {
 	case rsNode:
 		b.WriteString(heading("Which computer?", "The relay runs on one of the cluster's computers, at its address."))
 		b.WriteString(s.list.view(width))
+	case rsAccount:
+		b.WriteString(heading("Which Cloudflare account?", "You're signed in to more than one. The relay runs on this one's free plan."))
+		b.WriteString(s.list.view(width))
 	case rsNamespace:
 		b.WriteString(heading("Which namespace?", "Made for it if it isn't there."))
 		b.WriteString(s.field.alone(width))
@@ -673,10 +722,14 @@ func (s relayScreen) View(width int) string {
 		b.WriteString(heading("Name it", "What TVs show when choosing a relay. Not your full name."))
 		b.WriteString(s.field.alone(width))
 	case rsAddress:
-		b.WriteString(heading("Its address", "Where TVs will reach it: https:// with a public name, or http:// on a home network."))
+		sub := "Where TVs will reach it: https:// with a public name, or http:// on a home network."
+		if s.r.Where == "docker" {
+			sub += " Behind a tunnel: its compose.yaml (" + tildePath(s.r.Dir) + ") is yours to add it to, and kept through updates."
+		}
+		b.WriteString(heading("Its address", sub))
 		b.WriteString(s.field.alone(width))
 	case rsRun:
-		title := map[string]string{"add": "Making the relay", "key": "Adding a key", "rename": "Renaming it", "unkey": "Taking it out", "start": "Starting it", "update": "Updating it",
+		title := map[string]string{"signin": "Signing in to Cloudflare", "add": "Making the relay", "key": "Adding a key", "rename": "Renaming it", "unkey": "Taking it out", "start": "Starting it", "update": "Updating it",
 			"fix": "Fixing its address", "address": "Changing its address", "remove": "Removing the relay"}[s.op.what]
 		b.WriteString(heading(title, ""))
 		for _, st := range s.steps {
@@ -723,6 +776,9 @@ func (s relayScreen) View(width int) string {
 			sub = "Parties going on now on it end. Turn watch parties off on each server's owner page too."
 			if s.r.Where == "elsewhere" {
 				sub = "The tool forgets it; its folder stays. Stop it on its machine yourself."
+			}
+			if s.r.Where == "cloudflare" {
+				sub = "Its Worker is deleted from your Cloudflare account, and parties going on now on it end. Turn watch parties off on each server's owner page too."
 			}
 		}
 		b.WriteString(heading(s.list.opts[0].title+"?", sub))
@@ -799,7 +855,8 @@ func copyToClipboard(text string) error {
 // right (one under the other in a narrow window).
 func (s relayScreen) pageView(width int) string {
 	r := s.r
-	where := map[string]string{"docker": "On this computer", "kubernetes": "On Kubernetes  ·  " + r.Namespace, "elsewhere": "On another machine"}[r.Where]
+	where := map[string]string{"docker": "On this computer", "kubernetes": "On Kubernetes  ·  " + r.Namespace, "cloudflare": "On Cloudflare  ·  free plan",
+		"elsewhere": "On another machine"}[r.Where]
 	state := ""
 	switch {
 	case r.Status == settingUp:
@@ -825,6 +882,9 @@ func (s relayScreen) pageView(width int) string {
 	if r.Where == "elsewhere" {
 		left += detail(leftW, 12, 0, "Files", "", tildePath(r.Dir))
 	}
+	if r.Where == "cloudflare" {
+		left += detail(leftW, 12, 0, "Limits", "", "100,000 requests a day (free). Nothing slows a flood in front of it: the relay keeps its own limits.")
+	}
 	left += "\n  " + bold.Render("Keys") + "\n"
 	if len(r.Keys) == 0 {
 		left += "  " + muted.Render("none yet") + "\n"
@@ -836,6 +896,8 @@ func (s relayScreen) pageView(width int) string {
 		mark := good.Render("✓ ")
 		if strings.Contains(strings.ToLower(s.note), "couldn't") || strings.Contains(s.note, "isn't") {
 			mark = bad.Render("✗ ")
+		} else if strings.Contains(s.note, "doesn't answer") {
+			mark = accent.Render("⚠ ")
 		}
 		left += "\n" + note(leftW, "  "+mark, s.note)
 	}

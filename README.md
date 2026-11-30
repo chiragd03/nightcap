@@ -77,7 +77,7 @@ Run `nightcap` again any time to see the server's status and logs, and to update
 - **Households and profiles.** Up to six profiles per household, each with its own history, languages and picks. One server can hold several households.
 - **Smart Search.** Type a feeling, like "robots and big ideas", and get picks, each with its reason.
 - **Play on TV.** Pick a film on your phone or laptop and press *Play on TV*. The TV asks once, then plays.
-- **Watch party.** Watch with friends in other homes: send a 6-digit code, and a 3, 2, 1 starts every screen together. Each home plays its own copy, so no video goes between homes. Up to 10 screens, on any of the apps.
+- **Watch party.** Watch with friends in other homes: send a 6-digit code, and a 3, 2, 1 starts every screen together. Each home plays its own copy, so no video goes between homes. Up to 10 screens, on any of the apps, and friends anywhere through a free relay on Cloudflare that the setup tool puts up for you.
 - **Live TV.** Your channel lists in one guide with logos and a live preview, events with more than one camera, and channel up and down on the remote.
 - **A player that heals itself.** Sources are ranked by language and quality, dead files are skipped in seconds, and it picks up from the same second if a stream drops.
 - **Bring your own AI, optional.** Add an AI key for picks and Smart Search, with a monthly limit you set. Nightcap works without one too.

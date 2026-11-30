@@ -4,6 +4,8 @@ The `nightcap` command: sets up a Nightcap server and manages it afterwards. It 
 
 Afterwards it shows each server's status and logs, and can update, restart, stop, start or remove it.
 
+It also runs watch party relays, the small service that keeps a party's screens in step: **On Cloudflare** (free, always on, for friends anywhere, at a fixed `https://….workers.dev` address; it needs a free Cloudflare account and Node.js), on this computer, on Kubernetes, or as files for another machine. A relay at home can get a public `https://` address behind your own tunnel or proxy with **Change its address**.
+
 Most people install the ready-built program from [Releases](https://github.com/chiragd03/nightcap/releases) instead of building it.
 
 ## Install
@@ -24,7 +26,6 @@ Then run `nightcap`. Use the arrow keys to choose, `enter` to select and `q` to 
 |---|---|
 | `nightcap` | Set up a server, or manage one set up before |
 | `nightcap update` | Update this program to the newest release |
-| `nightcap template "<server>" setup.json` | Give a server's own AIOStreams your own household setup (an AIOStreams export). With no file, it goes back to the server's default. |
 | `nightcap --version` | Show the version |
 
 The servers it sets up are listed in `~/.nightcap-setup/servers.json`, which holds no keys. Each server's keys stay in its own folder, in files only you can read.
@@ -55,6 +56,8 @@ Some tests need real services and run only when they're given:
 | `PG_TEST_URL` | Real database connections, with a throwaway Postgres's superuser (it makes and drops a test database and user) |
 | `DOCKER_TEST=1` | A real Postgres container, made and removed (needs Docker and a network named `nctest`) |
 | `TMDB_TEST_KEY` | A real TMDB key and a wrong one |
+| `NIGHTCAP_REAL_RELAY=1` | A real relay on this computer (needs Docker) |
+| `NIGHTCAP_REAL_CLOUDFLARE=1` | A real relay on Cloudflare (needs Node.js and a signed-in Cloudflare account) |
 
 ## Data it carries
 

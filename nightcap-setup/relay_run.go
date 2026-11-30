@@ -7,23 +7,41 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // relayOp is one change to a relay, a step at a time.
 type relayOp struct {
-	what    string // add, key, unkey, start, fix, address, rename, update, remove
+	what    string // signin (Cloudflare), add, key, unkey, start, fix, address, rename, update, remove
 	name    string // rename: its new name
 	r       savedRelay
 	ip      string // add/fix on Docker: the home address it's reached at
 	keyName string // key: its name (Key 1…)
 	keyID   string // key: the new key (set by it); unkey: the one to take out
-	url     string // address: another machine's new address
+	url     string // address: its new address
+	warn    string // said after it's done (an address that doesn't answer yet)
+	// signin: the Cloudflare accounts this computer is signed in to.
+	accounts []cfAccount
+	gone     string // unkey: the secret of the key taken out
 }
 
 func (o *relayOp) steps() []string {
+	if o.r.Where == "cloudflare" {
+		switch o.what {
+		case "signin":
+			return []string{"Getting Cloudflare's tool", "Signing in to Cloudflare (your browser may open)"}
+		case "add":
+			return []string{"Sending it to Cloudflare", "Giving it its keys", "Checking it answers"}
+		case "key", "unkey":
+			return []string{"Giving it its keys", "Checking it answers"}
+		case "rename", "update":
+			return []string{"Sending it to Cloudflare", "Checking it answers"}
+		}
+	}
 	switch o.what {
 	case "key", "unkey":
 		if o.r.Where == "elsewhere" {
@@ -37,6 +55,9 @@ func (o *relayOp) steps() []string {
 	case "fix":
 		return []string{"Checking it answers"}
 	case "address":
+		if o.r.Where != "elsewhere" {
+			return []string{"Checking it answers"}
+		}
 		return []string{"Writing its files"}
 	case "rename":
 		if o.r.Where == "elsewhere" {
@@ -67,18 +88,27 @@ func newRelay(where string) savedRelay {
 }
 
 func (o *relayOp) run(step stepFn) bool {
-	if o.what != "add" {
+	if o.what != "add" && o.what != "signin" {
 		o.r = freshRelay(o.r)
 	}
+	if name, err := relayName(o.name); o.what == "rename" && err == nil {
+		o.name = name // (as the relay shows it)
+	}
 	switch {
-	case o.what == "rename":
-		return o.rename(step)
-	case o.what == "update":
-		return o.update(step)
+	case o.what == "signin":
+		return o.signIn(step)
+	case o.what == "address" && o.r.Where != "elsewhere":
+		return o.changeAddress(step)
 	case o.what == "key":
 		return o.addKey(step)
 	case o.what == "unkey":
 		return o.dropKey(step)
+	case o.r.Where == "cloudflare": // (add, rename, update, remove)
+		return o.runCloudflare(step)
+	case o.what == "rename":
+		return o.rename(step)
+	case o.what == "update":
+		return o.update(step)
 	case o.r.Where == "elsewhere":
 		return o.runElsewhere(step)
 	case o.r.Where == "kubernetes":
@@ -252,6 +282,7 @@ func (o *relayOp) addKey(step stepFn) bool {
 
 func (o *relayOp) dropKey(step stepFn) bool {
 	keys, _ := readRelayKeys(o.r.Dir)
+	o.gone = keys[o.keyID] // (a Worker is waited for until it refuses it)
 	delete(keys, o.keyID)
 	o.r.Keys = slices.DeleteFunc(o.r.Keys, func(k relayKey) bool { return k.KeyID == o.keyID })
 	return o.rewriteKeys(step, keys)
@@ -265,6 +296,17 @@ func (o *relayOp) rewriteKeys(step stepFn, keys map[string]string) bool {
 			}
 			return "copy it to that machine and restart the relay there", o.keep()
 		})
+	}
+	if o.r.Where == "cloudflare" {
+		return step("Giving it its keys", func() (string, error) {
+			if err := writeRelayKeys(o.r.Dir, o.r, keys); err != nil {
+				return "", err
+			}
+			if err := o.keep(); err != nil {
+				return "", err
+			}
+			return o.cfKeys()
+		}) && step("Checking it answers", o.cfAnswers)
 	}
 	return step("Restarting it", func() (string, error) {
 		if err := writeRelayKeys(o.r.Dir, o.r, keys); err != nil {
@@ -557,7 +599,7 @@ func (o *relayOp) update(step stepFn) bool {
 			}
 			return "", o.keep()
 		}
-		if err := os.WriteFile(filepath.Join(o.r.Dir, "compose.yaml"), []byte(relayCompose(o.r, relayProject(o.r), o.r.HostPort)), 0o644); err != nil {
+		if err := newComposeImage(o.r.Dir); err != nil { // (its image line only: the rest may be the owner's)
 			return "", err
 		}
 		if err := writeRelayEnv(o.r); err != nil {
@@ -576,8 +618,51 @@ func (o *relayOp) update(step stepFn) bool {
 	})
 }
 
+var composeImageLine = regexp.MustCompile(`(?m)^(\s*image:\s*)["']?[^\s"']*nightcap-party[^\s"']*["']?`)
+
+// newComposeImage puts this tool's relay image in a relay's compose.yaml, changing nothing else in it
+// (a tunnel or proxy the owner added there stays).
+func newComposeImage(dir string) error {
+	path := filepath.Join(dir, "compose.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !composeImageLine.Match(data) {
+		return errors.New("its compose.yaml has no nightcap-party image: put " + partyImage + " in it yourself")
+	}
+	data = composeImageLine.ReplaceAll(data, []byte("${1}"+partyImage))
+	return os.WriteFile(path, data, 0o644)
+}
+
+// changeAddress gives a relay here (or on Kubernetes, or Cloudflare) another address: one behind a
+// tunnel or proxy, for friends far away. Saved even if it doesn't answer there yet (the tunnel may come
+// next); never one where another relay answers.
+func (o *relayOp) changeAddress(step stepFn) bool {
+	return step("Checking it answers", func() (string, error) {
+		id, err := partyInfo(o.url)
+		if err == nil && id != o.r.RelayID {
+			return "", errors.New("another relay answers at " + o.url)
+		}
+		o.r.URL = o.url
+		if err != nil {
+			o.warn = sentence(err.Error()) + " Check the tunnel or proxy points at it (it doesn't answer as this relay yet)."
+			return "not yet", o.keep()
+		}
+		return o.url, o.keep()
+	})
+}
+
 // relayName is a name as a relay may have it (at most 30 characters), or an error saying why not.
 func relayName(text string) (string, error) {
+	// (Control, invisible and direction-changing characters out, as the relay takes them out of what
+	// it shows: the name here is the one TVs see.)
+	text = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, text)
 	name := strings.Join(strings.Fields(text), " ")
 	switch {
 	case name == "":

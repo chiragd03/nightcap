@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,9 @@ func TestRealRelayDocker(t *testing.T) {
 	if err := saveRelay(r, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(r.Dir+"/compose.yaml", []byte(relayCompose(r, relayProject(r), r.HostPort)), 0o644); err != nil {
+	mine := "      # the owner's own line (a tunnel, say): kept through Update\n"
+	c := strings.Replace(relayCompose(r, relayProject(r), r.HostPort), "    restart: unless-stopped\n", "    restart: unless-stopped\n"+mine, 1)
+	if err := os.WriteFile(r.Dir+"/compose.yaml", []byte(c), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := composeLong(r.Dir, "up", "-d"); err != nil {
@@ -60,6 +63,9 @@ func TestRealRelayDocker(t *testing.T) {
 	}
 	if r = freshRelay(r); r.outdated() || checkStatus(t, r.URL) != 401 {
 		t.Errorf("after updating: %s, /v1/check %d", r.Image, checkStatus(t, r.URL))
+	}
+	if got, _ := os.ReadFile(r.Dir + "/compose.yaml"); !strings.Contains(string(got), mine) || !strings.Contains(string(got), partyImage) {
+		t.Errorf("Update undid the owner's compose.yaml:\n%s", got)
 	}
 	if !steps(&relayOp{what: "key", r: r, keyName: "Key 2"}) {
 		t.Fatal("adding a second server failed")
@@ -84,6 +90,15 @@ func TestRealRelayDocker(t *testing.T) {
 	}
 	if r = freshRelay(r); len(r.Keys) != 1 || r.Keys[0].KeyID != "key-2" {
 		t.Errorf("after taking one out: %+v", r.Keys)
+	}
+	// Behind a tunnel: an https:// address, kept (Fix its address isn't offered for it).
+	addr := &relayOp{what: "address", r: r, url: "https://party.example.com"}
+	if !steps(addr) || addr.warn == "" {
+		t.Errorf("changing its address: warned %q", addr.warn)
+	}
+	s := relayScreen{r: r}
+	if s.toOne(""); s.r.URL != "https://party.example.com" || slices.ContainsFunc(s.list.opts, func(o option) bool { return o.value == "fix" }) {
+		t.Errorf("after: %s, %+v", s.r.URL, s.list.opts)
 	}
 }
 
