@@ -17,6 +17,7 @@ import type { LinkAnswer } from './link'
 import * as PlayOrder from '../playOrder'
 import { suspect, type Play, type Stream, type Subtitle } from '../types'
 import { SPOKEN, languageName } from './languages'
+import { SkipTimes, type AskSkips, type Skips } from './skips'
 
 export { SPOKEN, languageName, namedLanguage, trackLanguages } from './languages'
 
@@ -268,6 +269,8 @@ export type Host = {
   headerIndexes: boolean
   /** Who's watching (a profile's id): the next episode's answer asked ahead is theirs only. */
   profileKey(): string
+  /** An episode's skip times for a file [lengthMs] long (/launcher/skips): throws on any failure. Absent: never asked. */
+  skips?: AskSkips
   /** A watch party's film (the web app only; absent, or null when there's none): which file to try next.
    * [open]: the untried files it may try now, by the usual rules (never one named as another title's, or
    * seen gone); [tryable]: the untried files it may try now at all. Null: the usual order. While a party
@@ -297,6 +300,7 @@ export class Session {
   private profileAudio: string[] = []
   private linksExpireAt = 0
   private answeredAt = 0
+  private skipTimes: SkipTimes | null = null
 
   // The walk through the files.
   private tried = new Set<string>()
@@ -417,6 +421,7 @@ export class Session {
   close() {
     this.gone = true
     this.opening++
+    this.skipTimes?.close()
     // (An ask again the server is holding: called off.)
     this.asking?.abort()
     this.asking = null
@@ -509,6 +514,10 @@ export class Session {
 
   private answer(p: Play) {
     this.play_ = p
+    // (Skip intro's times: asked as the file plays, once per source; skips.ts. A later answer keeps them.)
+    if (!this.skipTimes && this.host.skips) {
+      this.skipTimes = new SkipTimes({ steadyMs: p.skipsSteadyMs, episode: this.videoId, ask: this.host.skips, changed: () => this.set({}) })
+    }
     this.streams = p.streams
     this.keys = keysOf(p.streams)
     this.subtitles = p.subtitles
@@ -854,6 +863,8 @@ export class Session {
 
   private open(index: number, url: string, at: number, youtube?: string) {
     const attempt = this.opening
+    // (Skip times are one file's: another source's are asked for once it plays.)
+    this.skipTimes?.newSource(index)
     clearTimeout(this.stalled)
     this.stalled = setTimeout(() => this.stall(attempt), this.startTimeout)
     this.set({ open: { attempt, index, url, at, timeoutMs: this.startTimeout, youtube } })
@@ -1214,6 +1225,16 @@ export class Session {
   time(attempt: number, ms: number) {
     if (attempt === this.opening && this.started) this.lastGood = ms
   }
+
+  /** A tick of the file [attempt] playing at [timeMs], [lengthMs] long (0: not known): skip times are asked
+   * for once its length has stayed the same a while (once per source; never when the server has them off). */
+  skipsTick(attempt: number, timeMs: number, lengthMs: number) {
+    if (attempt !== this.opening || !this.started || this.gone || this.current < 0) return
+    this.skipTimes?.tick(this.current, timeMs, lengthMs)
+  }
+
+  /** Skip intro's and Next Up's times for the file playing, [lengthMs] long; null when not known for it. */
+  skips(lengthMs: number): Skips | null { return this.skipTimes?.for(lengthMs) ?? null }
 
   /** The file's length is known: one far too short is an error clip, not the video. */
   length(attempt: number, ms: number) {

@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException
 
 from . import (schema, accounts, adminpin, appupdate, devices, extensions, filetracks, playlinks, discovery, home, livetv, moving, owner, pages, party, playback, playon, profiles, recommend, refresh,
-               search, send, sources, store, tries, watching, widgets)
+               search, send, skips, sources, store, tries, watching, widgets)
 from .cache import cached, changed
 from .version import VERSION
 from .ai import AIUnavailable, usable as ai_usable, usage_summary
@@ -558,6 +558,13 @@ def searched(body: Searched = parsed(Searched)):
 
 
 # ---------- Playing ----------
+
+@app.get("/launcher/skips/{vid}.json", dependencies=[Profile])
+def skip_times(vid: str, length: int = Query(..., ge=skips.LENGTH_MIN_MS, le=skips.LENGTH_MAX_MS)):
+    """An episode's intro and credits times for the file playing, [length] ms long (see skips.py):
+    nulls when they aren't known for that cut. Kept by the device for as long as it plays the file."""
+    return answer(skips.times(unquote(vid), length))
+
 
 @app.get("/launcher/play/{ctype}/{vid}.json", dependencies=[Profile])
 def play(request: Request, ctype: Literal["movie", "series"], vid: str, binge: str | None = None, more: bool = False,

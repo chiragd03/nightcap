@@ -7,7 +7,7 @@ export { tmdbLogo }
 
 /** TMDB's API terms ask for its logo and this line, word for word. */
 export const TMDB_NOTICE = 'This product uses the TMDB API but is not endorsed or certified by TMDB.'
-export const DATA_CREDITS = 'Weather data by Open-Meteo.com  ·  Episode data from TVmaze'
+export const DATA_CREDITS = 'Weather data by Open-Meteo.com  ·  Episode data from TVmaze  ·  Skip times from SkipDB (ODbL) and TheIntroDB'
 /** Nightcap's own licence, and where its source is (the AGPL asks for the way to it to be shown). */
 export const SOURCE_URL = 'https://github.com/chiragd03/nightcap'
 export const SOURCE_NOTE = 'Nightcap is free software under the GNU AGPL-3.0. Source: github.com/chiragd03/nightcap'

@@ -209,6 +209,32 @@ hidden_days = 7              # …for this long, then tried again (one that play
 failure_gap_minutes = 60     # failures closer together than this count once
 languages_said_share = 0.6   # the language filter is shown only when this share of the channels say their language
 
+# ---------- Skip intro ----------
+
+[skips]
+# An episode's intro and credits times for the players' "Skip intro" button and Next Up, from free public
+# databases (SkipDB, then TheIntroDB). Sent out: only the episode's IMDb id, season and episode, and the
+# file's length. false: never looked up, and the players show no button.
+enabled = true
+length_tolerance_ms = 2000    # a database's times are used only for a file this close to the length it measured
+skipdb_matches = "exact"      # SkipDB's match kinds that are used, comma-separated ("exact": measured on a file within 2 s of this one, whatever length_tolerance_ms says)
+skipdb_min_confidence = 0.8
+theintrodb_min_confidence = 0.8
+theintrodb_min_submissions = 2
+intro_min_seconds = 5         # an intro shorter or longer than these isn't believed
+intro_max_seconds = 180
+intro_within_percent = 40     # an intro must end in this first share of the file
+credits_after_percent = 75    # credits must start after this share of the file
+credits_last_percent = 10     # Next Up shows at the credits only when they start in this last share; keep it under playback.next_episode_lookup_percent
+credits_end_slack_seconds = 5 # …and only when they run to the end (within this): a scene after them would be skipped
+hide_before_end_ms = 1000     # the button goes this long before the intro ends
+steady_ms = 3000              # the player asks once the file's length has stayed the same this long
+skipdb_per_minute = 60        # limits, per running server (the databases' free limits are 120 a minute and 5000 a day)
+theintrodb_per_day = 2000
+per_household_per_hour = 60   # new episodes (or lengths) a household may look up
+theintrodb_per_10_seconds = 25
+pause_after_limit_seconds = 300   # a database that says "too many requests" isn't asked for this long
+
 # =====================================================================================================
 # ADVANCED
 #
@@ -236,6 +262,8 @@ trailers_days = 7
 genre_lists_days = 7
 original_language_days = 30
 found_days = 120             # a title's TMDB match (id, language): it doesn't change
+skips_days = 30              # an episode's intro and credits times (skips.py)
+skips_empty_hours = 24       # …when the databases had none yet
 imdb_ids_days = 30
 netflix_lookup_days = 30
 no_match_hours = 12          # a chart title or IMDb id TMDB doesn't have (yet: new shows get added): asked again after this
@@ -288,6 +316,7 @@ plugins_after_seconds = 30   # the plugins are asked when nothing known to be th
 addon_failed_seconds = 60    # an add-on that failed (or didn't answer in time) isn't asked again for this long by Home
 subtitles_wait_seconds = 8   # subtitles waited for at most this long after the streams are in (later ones come with the next ask)
 livetv_list_seconds = 20     # reading a channel list
+skips_seconds = 3            # asking one skip-times database (all of it)
 
 [advanced.pools]
 # How many at once. More database connections need a database that allows them.

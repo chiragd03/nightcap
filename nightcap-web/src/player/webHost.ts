@@ -27,4 +27,5 @@ export const webHost: Host = {
   // (The smart way reads the file's own tracks, in the header's order.)
   headerIndexes: true,
   profileKey: () => api.profile.get() ?? '',
+  skips: (episode, lengthMs, signal) => api.skipTimes(episode, lengthMs, signal),
 }

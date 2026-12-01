@@ -4,6 +4,7 @@
 import { askLink, linkPath } from '../../../src/player/link'
 import { NOT_ON_THIS_TV, type Host, type PlayAsk } from '../../../src/player/session'
 import { notOutYet } from '../../../src/player/words'
+import type { SkipAnswer } from '../../../src/player/skips'
 import type { Play, Stream } from '../../../src/types'
 import * as api from '../api'
 import { kind, type Kind } from '../platform'
@@ -75,4 +76,6 @@ export const tvHost: Host = {
   // (Off: the TV may list its tracks in another order than the header's.)
   headerIndexes: false,
   profileKey: () => store.currentProfile.get() ?? '',
+  skips: (episode, lengthMs, signal) =>
+    api.call<SkipAnswer>(`/launcher/skips/${encodeURIComponent(episode)}.json?length=${Math.round(lengthMs)}`, { signal }),
 }

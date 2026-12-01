@@ -21,6 +21,9 @@
   flex: none;
   display: flex;
   flex-direction: column;
+  /* (Said: Safari's own style for a button lines its items up at the start, so the tile was 0 wide (no box,
+     its lazy logo never loaded) and the name as wide as its text, over the next card's.) */
+  align-items: stretch;
   gap: 3px;
   width: clamp(220px, 19vw, 300px);
   padding: 0;

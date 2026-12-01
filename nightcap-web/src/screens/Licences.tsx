@@ -31,6 +31,9 @@ export default function Licences() {
             <a href="https://open-meteo.com" target="_blank" rel="noopener noreferrer">Weather data by Open-Meteo.com</a>
             <span aria-hidden>  ·  </span>
             <a href="https://www.tvmaze.com" target="_blank" rel="noopener noreferrer">Episode data from TVmaze</a>
+            <span aria-hidden>  ·  </span>
+            {/* (SkipDB's data is under the ODbL, which asks for this credit.) */}
+            Skip times from <a href="https://skipdb.tv" target="_blank" rel="noopener noreferrer">SkipDB</a> (<a href="https://opendatacommons.org/licenses/odbl/" target="_blank" rel="noopener noreferrer">ODbL</a>) and <a href="https://theintrodb.org" target="_blank" rel="noopener noreferrer">TheIntroDB</a>
           </p>
           <p className="lic-data"><a href={SOURCE_URL} target="_blank" rel="noopener noreferrer">{SOURCE_NOTE}</a></p>
         </div>

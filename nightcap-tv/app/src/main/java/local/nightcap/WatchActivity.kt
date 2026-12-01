@@ -558,6 +558,8 @@ class WatchActivity : TvActivity() {
         json.optLong("switchWithinMs").takeIf { it > 0 }?.let { switchWithinMs = it }
         json.optLong("switchLengthDiffMs").takeIf { it > 0 }?.let { switchLengthDiffMs = it }
         json.optInt("nextLookupPercent").takeIf { it > 0 }?.let { nextLookupPercent = it }
+        // (Missing or null: skip times are off on this server, and they're never asked for.)
+        skipsSteadyMs = json.optLong("skipsSteadyMs").coerceAtLeast(0)
         json.optInt("audioPickSwitches").takeIf { it > 0 }?.let { huntSwitches = it }
         json.optInt("audioPickChecks").takeIf { it > 0 }?.let { huntChecks = it }
         json.optLong("audioPickMs").takeIf { it > 0 }?.let { huntMs = it }
@@ -1194,6 +1196,8 @@ class WatchActivity : TvActivity() {
         subsPicked = false
         // (This file's own length, once libVLC says it; its online subtitles, once loaded.)
         length = 0L
+        // (Skip times are for one file's length: this one's are asked for once it plays.)
+        dropSkips()
         slavesAdded = 0
         onlineSub = null
         val s = streams[index]
@@ -1359,6 +1363,8 @@ class WatchActivity : TvActivity() {
                 if (scrubTo == null) drawTimeline(event.timeChanged)
                 countPlayed(event.timeChanged)
                 checkUpNext(event.timeChanged)
+                askSkips()
+                updateSkip(event.timeChanged)
             }
             MediaPlayer.Event.EndReached -> {
                 // A source that "ends" after a few minutes, or before where we resumed, wasn't the
@@ -1371,7 +1377,8 @@ class WatchActivity : TvActivity() {
                 if (len > 0 && lastTime in 0 until len - DROPPED_BEFORE_END_MS) return failed("dropped")
                 // (In a party nothing more is followed: the host picks what's next.)
                 if (inParty) party?.ended()
-                if (nextEpisode != null && !upNextDismissed && !inParty) return playNext()
+                // (Up next put away with Cancel still plays the next episode at the end.)
+                if (nextEpisode != null && !inParty) return playNext()
                 saveProgress(finished = true)
                 leaving = true
                 // The rating card is up, unanswered: it stays its full time on the last picture, and the
@@ -2319,6 +2326,7 @@ class WatchActivity : TvActivity() {
         if (show && loading.visibility == View.VISIBLE) return
         if (show == (controls.visibility == View.VISIBLE && controls.alpha > 0f)) return
         if (show) {
+            hideSkip()
             controls.visibility = View.VISIBLE
             syncPlayIcon()
             handler.removeCallbacks(iconTick)
@@ -2327,7 +2335,10 @@ class WatchActivity : TvActivity() {
             drawTimeline(scrubTo ?: time())
             if (panel.visibility != View.VISIBLE) focusTimeline()
         } else {
-            controls.animate().alpha(0f).setDuration(260).withEndAction { controls.visibility = View.INVISIBLE }.start()
+            controls.animate().alpha(0f).setDuration(260).withEndAction {
+                controls.visibility = View.INVISIBLE
+                if (!released) updateSkip(time())
+            }.start()
             focusTimeline()
         }
     }
@@ -2336,11 +2347,14 @@ class WatchActivity : TvActivity() {
      *  choice keeps the focus, or the next press would count from its first choice. */
     private fun focusTimeline() {
         if (listOf(rateCard, exitCard).any { it.visibility == View.VISIBLE }) return
+        // (Up next keeps its picked button lit.)
+        if (upNext.visibility == View.VISIBLE) return focusUpNext()
         timeline.requestFocus()
     }
 
     /** Back to the loading screen mid-film (a new source opening): the controls go at once. */
     private fun showLoading() {
+        hideSkip()
         controls.animate().cancel()
         controls.alpha = 0f
         controls.visibility = View.INVISIBLE
@@ -2555,17 +2569,19 @@ class WatchActivity : TvActivity() {
             else -> return true
         }
         if (upNext.visibility == View.VISIBLE) when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> return true.also { playNext() }
-            // Back (or going back) means "let me watch the end": no autoplay this time.
-            KeyEvent.KEYCODE_BACK -> return true.also { upNextDismissed = true; hideUpNext() }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> { upNextDismissed = true; hideUpNext() }
+            // Back (or going back) means "let me watch the end": the card goes (the next episode still
+            // plays when this one ends).
+            KeyEvent.KEYCODE_BACK -> return true.also { cancelUpNext() }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> cancelUpNext()
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE ->
-                return true.also { mediaKey(event.keyCode); if (upNext.visibility == View.VISIBLE) upNextPlay.requestFocus() }
+                return true.also { mediaKey(event.keyCode); focusUpNext() }
             // Skipping forward is heading for the next episode: Up next and its countdown stay.
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> return true.also {
-                scrub(1, event.repeatCount)
-                if (upNext.visibility == View.VISIBLE) upNextPlay.requestFocus()
-            }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> return true.also { scrub(1, event.repeatCount); focusUpNext() }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> return true.also { upNextKey(event) }
+            // Volume is the TV's; anything else does nothing, as before.
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE ->
+                return super.dispatchKeyEvent(event)
             else -> return true
         }
         val code = event.keyCode
@@ -2584,7 +2600,8 @@ class WatchActivity : TvActivity() {
             when (code) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> scrub(-1, event.repeatCount)
                 KeyEvent.KEYCODE_DPAD_RIGHT -> scrub(1, event.repeatCount)
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> togglePause()
+                // (While "Skip intro" shows, OK skips; Down still opens the controls.)
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> if (skipShown) skipIntro() else togglePause()
                 KeyEvent.KEYCODE_DPAD_UP -> setControls(true)
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     setControls(true)
@@ -3829,10 +3846,127 @@ class WatchActivity : TvActivity() {
             parent.addView(this)
         }
 
+    // ---------- Skip intro ----------
+
+    /** The server's intro and credits times for one file's length (see /launcher/skips): -1 when not known. */
+    private class Skips(val lengthMs: Long, val toleranceMs: Long, val hideBeforeEndMs: Long,
+                        val introStart: Long, val introEnd: Long, val creditsStart: Long) {
+        /** Credits Up next may show at: known, and not already reached when the answer came. */
+        var creditsUsable = false
+    }
+
+    /** From the play answer: how long the file's length must stay the same before skip times are asked
+     *  for (0: they're off on this server). */
+    private var skipsSteadyMs = 0L
+    private var skips: Skips? = null
+    /** The source skip times were asked for (asked once per source). */
+    private var skipsAskedFor = -1
+    private var skipsLength = 0L
+    private var skipsLengthSince = 0L
+    /** Skipped: the button stays away until playback is past the intro, or back before it. */
+    private var skipped = false
+    private val skipsIo = Executors.newSingleThreadExecutor()
+    private val skipButton by lazy { findViewById<TextView>(R.id.skipIntro) }
+    private val skipShown get() = skipButton.visibility == View.VISIBLE
+
+    /** Whether [s] was worked out for the file playing (its length within the server's tolerance). */
+    private fun fits(s: Skips) = goodLength > 0 && kotlin.math.abs(goodLength - s.lengthMs) <= s.toleranceMs
+
+    /** A new source: the last one's times go. */
+    private fun dropSkips() {
+        skips = null
+        skipsAskedFor = -1
+        skipsLength = 0L
+        skipped = false
+        hideSkip()
+    }
+
+    /** Asks the server once for this source's skip times, when it's an episode and its length has
+     *  stayed the same for skipsSteadyMs. Nothing happens on a failure: no button. */
+    private fun askSkips() {
+        if (skipsSteadyMs <= 0 || !started || current < 0 || skipsAskedFor == current || ':' !in videoId) return
+        val len = goodLength.takeIf { it > 0 && it == length } ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (len != skipsLength) {
+            skipsLength = len
+            skipsLengthSince = now
+            return
+        }
+        if (now - skipsLengthSince < skipsSteadyMs) return
+        val source = current
+        skipsAskedFor = source
+        val path = "/launcher/skips/${Uri.encode(videoId)}.json?length=$len"
+        runCatching {
+            skipsIo.execute {
+                val got = runCatching {
+                    skipsClient.newCall(Request.Builder().url(Server.url + path).build()).execute().use { r ->
+                        if (!r.isSuccessful) null else JSONObject(r.body!!.string())
+                    }
+                }.onFailure { Log.i(TAG, "Skip times: ${it.javaClass.simpleName}") }.getOrNull() ?: return@execute
+                fun at(o: JSONObject?, key: String) = o?.optLong(key, -1L)?.takeIf { it >= 0 } ?: -1L
+                val intro = got.optJSONObject("intro")
+                val credits = got.optJSONObject("credits")
+                val s = Skips(got.optLong("lengthMs"), got.optLong("toleranceMs"), got.optLong("hideBeforeEndMs"),
+                    at(intro, "startMs"), at(intro, "endMs"), at(credits, "startMs"))
+                handler.post {
+                    if (released || isFinishing || current != source || !fits(s)) return@post
+                    s.creditsUsable = s.creditsStart > 0 && time() < s.creditsStart
+                    skips = s
+                    updateSkip(time())
+                }
+            }
+        }
+    }
+
+    /** Shows "Skip intro" while the intro plays and nothing else is up; hides it otherwise. */
+    private fun updateSkip(time: Long) {
+        val s = skips
+        if (s == null || s.introEnd <= 0 || !fits(s)) return hideSkip()
+        if (skipped && (time >= s.introEnd || time < s.introStart)) skipped = false
+        val show = !skipped && time >= s.introStart && time < s.introEnd - s.hideBeforeEndMs &&
+            started && scrubTo == null && !controlsShown && controls.visibility != View.VISIBLE &&
+            loading.visibility != View.VISIBLE && panel.visibility != View.VISIBLE &&
+            listOf(upNext, rateCard, exitCard).none { it.visibility == View.VISIBLE } && !Sheet.open &&
+            (!inParty || party?.host == true)
+        if (show == skipShown) return
+        if (show) {
+            skipButton.alpha = 0f
+            skipButton.visibility = View.VISIBLE
+            skipButton.animate().alpha(1f).setDuration(200).start()
+        } else hideSkip()
+    }
+
+    private fun hideSkip() {
+        skipButton.animate().cancel()
+        skipButton.visibility = View.GONE
+    }
+
+    /** OK on "Skip intro": to the intro's end, the way a scrub goes there (a party's host: everyone). */
+    private fun skipIntro() {
+        val s = skips ?: return
+        hideSkip()
+        skipped = true
+        // (A file that can't seek: the button just goes, for this intro. Asked here, not every tick: libVLC's
+        // getter can block.)
+        if (!seekable()) return
+        handler.removeCallbacks(commitScrub)
+        scrubTo = s.introEnd
+        commitScrub.run()
+    }
+
     // ---------- Up next ----------
 
     private var nextEpisode: NextEpisode? = null
     private var upNextDismissed = false
+    /** Where Up next was put away (Cancel): it's offered again only once playback goes back before this. */
+    private var dismissedAt = 0L
+    /** Where Up next showed in this episode (MAX_VALUE: not yet). */
+    private var upNextFrom = Long.MAX_VALUE
+    /** Its countdown stopped by a key: Play now and Cancel are offered ([upNextOnCancel]: Cancel picked). */
+    private var upNextChoosing = false
+    private var upNextOnCancel = false
+    private var upNextShownAt = 0L
+    private val upNextCancel by lazy { findViewById<TextView>(R.id.upNextCancel) }
     private var countdown = 0
     /** Set once we've saved the final position ourselves, so leaving doesn't overwrite it. */
     private var leaving = false
@@ -3867,24 +4001,85 @@ class WatchActivity : TvActivity() {
         // In the episode's last stretch, the next episode's sources are found ahead of time, so skipping
         // to it in the credits starts it at once.
         if (started && len - time <= lookAheadMs(len)) prefetchNext(next)
-        val inEnd = len - time <= UP_NEXT_AT_MS
+        // (Where it shows: UP_NEXT_AT_MS before the end, or where the credits start when that's sooner.)
+        // (Once shown, its point stays for the episode: a source change mustn't take it away mid-credits.)
+        val at = minOf(upNextAt(len), upNextFrom)
+        val inEnd = time >= at
         val shown = upNext.visibility == View.VISIBLE
         when {
             inEnd && !shown && !upNextDismissed && scrubTo == null && panel.visibility != View.VISIBLE -> {
+                upNextFrom = at
+                hideSkip()
                 findViewById<TextView>(R.id.upNextName).text = next.label
                 findViewById<ImageView>(R.id.upNextStill).load(next.still)
                 countdown = UP_NEXT_COUNTDOWN
+                upNextChoosing = false
+                upNextOnCancel = false
+                upNextCancel.visibility = View.GONE
                 upNextPlay.text = "▶  Play now  ·  $countdown"
                 upNext.alpha = 0f
                 upNext.visibility = View.VISIBLE
                 upNext.animate().alpha(1f).setDuration(250).start()
+                upNextShownAt = SystemClock.uptimeMillis()
                 upNextPlay.isFocusable = true
                 upNextPlay.requestFocus()
                 handler.postDelayed(tickDown, 1_000)
             }
-            !inEnd && shown -> hideUpNext()
-            !inEnd -> upNextDismissed = false
+            // (Only a time from a file that has started counts as going back: a new source's first tick can
+            // land a little early.)
+            !inEnd && shown && started -> hideUpNext()
+            // (Put away: back again only once the viewer goes back before where it was.)
+            upNextDismissed && time < dismissedAt && started -> upNextDismissed = false
         }
+        // (Gone back before where it showed: it's worked out afresh.)
+        if (!inEnd && started) upNextFrom = Long.MAX_VALUE
+    }
+
+    /** Where Up next shows in a file [len] long: UP_NEXT_AT_MS before its end, or where its credits start
+     *  when the server knows that for this file and it's sooner. */
+    private fun upNextAt(len: Long): Long {
+        val end = len - UP_NEXT_AT_MS
+        val credits = skips?.takeIf { it.creditsUsable && fits(it) }?.creditsStart ?: return end
+        return minOf(end, credits)
+    }
+
+    /** A key on Up next: the first press stops its countdown and offers Play now and Cancel; then
+     *  Left and Right pick, OK does it. A held key (or one pressed before the card came) only stops
+     *  nothing, except Right, which goes on skipping forward as before. */
+    private fun upNextKey(event: KeyEvent) {
+        val code = event.keyCode
+        if (!upNextChoosing) {
+            if (event.repeatCount > 0 || event.downTime < upNextShownAt) {
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { scrub(1, event.repeatCount); focusUpNext() }
+                return
+            }
+            handler.removeCallbacks(tickDown)
+            upNextChoosing = true
+            upNextOnCancel = false
+            upNextPlay.text = "▶  Play now"
+            upNextCancel.visibility = View.VISIBLE
+            upNextCancel.isFocusable = true
+            focusUpNext()
+            return
+        }
+        when (code) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> { upNextOnCancel = false; focusUpNext() }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> { upNextOnCancel = true; focusUpNext() }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> if (upNextOnCancel) cancelUpNext() else playNext()
+        }
+    }
+
+    private fun focusUpNext() {
+        if (upNext.visibility != View.VISIBLE) return
+        (if (upNextChoosing && upNextOnCancel) upNextCancel else upNextPlay).requestFocus()
+    }
+
+    /** Cancel (or Back): the card goes, and stays away unless the viewer goes back before it; the next
+     *  episode still plays when this one ends. */
+    private fun cancelUpNext() {
+        upNextDismissed = true
+        dismissedAt = upNextFrom.takeIf { it != Long.MAX_VALUE } ?: time()
+        hideUpNext()
     }
 
     /** Whether playback is in the last stretch (where Up next shows): the episode counts as finished. */
@@ -3927,6 +4122,9 @@ class WatchActivity : TvActivity() {
 
     private fun hideUpNext() {
         handler.removeCallbacks(tickDown)
+        upNextChoosing = false
+        upNextOnCancel = false
+        upNextCancel.visibility = View.GONE
         upNext.visibility = View.GONE
         timeline.requestFocus()
     }
@@ -4012,6 +4210,7 @@ class WatchActivity : TvActivity() {
         moreIo.shutdown()
         againIo.shutdown()
         io.shutdown()
+        skipsIo.shutdown()
     }
 
     companion object {
@@ -4186,6 +4385,8 @@ class WatchActivity : TvActivity() {
             Feed.http.newBuilder().followRedirects(false).followSslRedirects(false)
                 .readTimeout(25, java.util.concurrent.TimeUnit.SECONDS).build()
         }
+        /** Skip times from the server: a short wait, as the intro is short. */
+        private val skipsClient by lazy { Feed.http.newBuilder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build() }
         /** For the TV's own look at an address: no Nightcap headers (it's another site), 8 s a call. */
         private val checkClient by lazy {
             okhttp3.OkHttpClient.Builder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()

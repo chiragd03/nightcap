@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 
 from guessit import guessit
 
-from . import accounts, linkstate, playlinks, sources, store
+from . import accounts, linkstate, playlinks, skips, sources, store
 from . import cache
 from .cache import cached
 from .config import LOOKUP_BUDGET_S as LOOKUP_BUDGET, S
@@ -1325,4 +1325,7 @@ def play_info(ctype, vid, binge=None, more=False, audio=None, every_addon=False,
         # A language picked in Audio: how many versions the player may switch to and check, and for how long.
         "audioPickSwitches": S.playback.audio_pick_switches, "audioPickChecks": S.playback.audio_pick_checks,
         "audioPickMs": S.playback.audio_pick_seconds * 1000,
+        # An episode's player asks /launcher/skips once the file's length has stayed the same this long
+        # (none: skip times are off on this server, and it never asks).
+        "skipsSteadyMs": S.skips.steady_ms if S.skips.enabled and skips.EPISODE.match(vid) else None,
     }

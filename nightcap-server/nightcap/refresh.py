@@ -32,7 +32,7 @@ MIN_REBUILD_S = S.advanced.refresh.min_rebuild_seconds
 SWEEP = [("discover:", 3), ("pool:", 3), ("quick:", 2), ("smart:", 3), ("cinemeta:", 3), ("extras:", 7),
          ("similarpool:", 3), ("similar:", 14), ("title:", 3), ("browse:", 3), ("preview:", 3), ("person:", 3),
          ("weather:", 1), ("tvmaze:", 3), ("ready:", 3), ("lang:", 3),
-         ("lookup:", 60), ("imdb:", 60), ("found:", 150), ("seasonlength:", 14)]
+         ("lookup:", 60), ("imdb:", 60), ("found:", 150), ("seasonlength:", 14), ("skips:", 40)]
 _swept = [0.0]
 
 

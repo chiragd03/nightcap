@@ -17,6 +17,7 @@ import type { Card, Header, Play, Stream, Subtitle } from '../types'
 import { YouTubeVideo } from '../youtube'
 import { webHost } from '../player/webHost'
 import { Progress, SAVE_EVERY_MS, SwitchMark, nearEnd, sameSubtitle as same, subtitleText, watchdog } from '../player/playback'
+import { NextUp, enterIsThePlayers, nextUpAt, skipWindow } from '../player/skips'
 import { wide } from '../images'
 import { isChunkError, playerShown } from '../appUpdate'
 import Problem from '../components/Problem'
@@ -38,9 +39,9 @@ import './Player.css'
 
 const SOUND_CHECK_MS = 4_000     // Chromium: no sound decoded by then means it can't play the sound
 const PROBE_MS = 8_000           // looking into a file takes longer than this: it's played as it is
-const UP_NEXT_AT_S = 25          // the Up next card, this long before the end
-const UP_NEXT_COUNT = 10
 const HIDE_CONTROLS_MS = 3_000
+/** The keys Up next takes (the remote's arrows and OK). */
+const NEXT_UP_KEYS: Record<string, 'up' | 'down' | 'left' | 'right' | 'ok'> = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'ok' }
 /** A phone or tablet: taps show and hide the controls, a double tap on a side skips 10 s. (Followed as it
  * changes: a laptop turned into a tablet, a trackpad put on an iPad.) */
 const coarse = typeof matchMedia === 'function' ? matchMedia('(pointer: coarse)') : null
@@ -691,8 +692,12 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
     dog.current = d
     return () => { d.stop(); dog.current = null }
   }, [waiting, paused, view.everStarted, open?.attempt])
-  const [upNext, setUpNext] = useState<number | null>(null)
-  const [upNextDismissed, setUpNextDismissed] = useState(false)
+  // Up next (Next Up), near the end of an episode or at its credits (player/skips.ts).
+  const [, redrawNext] = useState(0)
+  const [nextUp] = useState(() => new NextUp(() => redrawNext(n => n + 1)))
+  const upNext = nextUp.view.shown ? nextUp.view : null
+  // Skip intro: pressed for this intro (it stays away until playback is past the intro, or back before it).
+  const skippedIntro = useRef(false)
   const onTime = () => {
     // (An old file's last word while the next one takes its place: nothing to show.)
     const v = video.current
@@ -704,13 +709,16 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
     // (Switching tracks, the video restarts its source from 0 for a moment: where it was stays.)
     if (switchMark.time(s, now)) s.time(attempt, now * 1000)
     shownAt.current = now * 1000
+    // (Skip intro's times, asked once the length has stayed the same a while; the button's window.)
+    const lenMs = goodLength.current * 1000
+    s.skipsTick(attempt, now * 1000, lenMs)
+    skippedIntro.current = skipWindow(s.skips(lenMs), now * 1000, skippedIntro.current).skipped
     // (In a party nothing comes next by itself: the host picks what's next.)
     if (partyOn()) return
-    // Up next, near the end of an episode; back out of the end, it goes (and may come again).
+    // Up next, near the end of an episode or at its credits; back out of it, it goes (and may come again).
     const left = v.duration ? v.duration - now : Infinity
     nearEnd(s, play?.next?.id, left)
-    if (play?.next && !upNextDismissed && left <= UP_NEXT_AT_S && upNext == null) setUpNext(UP_NEXT_COUNT)
-    if (left > UP_NEXT_AT_S) { if (upNext != null) setUpNext(null); if (upNextDismissed) setUpNextDismissed(false) }
+    if (play?.next && v.duration) nextUp.tick(now * 1000, v.duration * 1000, s.skips(lenMs), { started: s.isStarted(), mayShow: panel == null && !drag.on })
   }
   // (Finished only from the credits on, or Up next: Next pressed early keeps this one's place.)
   const goNext = useCallback((finished?: boolean) => {
@@ -718,25 +726,26 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
     const v = video.current
     // (The language heard kept as the show's, however early, and sent with this save: session.ts.)
     s.leavingForNext()
-    save(false, finished ?? (!!v?.duration && v.duration - v.currentTime <= UP_NEXT_AT_S))
+    save(false, finished ?? (!!v?.duration && v.currentTime * 1000 >= nextUpAt(v.duration * 1000, s.skips(goodLength.current * 1000))))
     leaving.current = true
     const binge = s.stream()?.bingeGroup
     navigate(`/watch/series/${play.next.id}${binge ? `?binge=${encodeURIComponent(binge)}` : ''}`,
       { replace: true, state: { art: fallback ?? art, fallback, carry: s.carry() } })
   }, [play, stream, save, navigate, art, fallback, s])
-  // (Counting down only while it plays: not paused, not reconnecting.)
+  // (Counting down only while it plays: not paused, not reconnecting; stopped by a key, it waits.)
+  const counting = !!upNext && !upNext.choosing, count = upNext?.count
   useEffect(() => {
-    if (upNext == null || paused || view.loading) return
-    if (upNext <= 0) return goNext(true)
-    const t = setTimeout(() => setUpNext(n => (n == null ? n : n - 1)), 1000)
+    if (!counting || paused || view.loading) return
+    const t = setTimeout(() => { if (nextUp.second()) goNext(true) }, 1000)
     return () => clearTimeout(t)
-  }, [upNext, paused, goNext, view.loading])
+  }, [counting, count, paused, goNext, view.loading])
   const onEnded = () => {
     const v = video.current
     // (Where it got to before the end, against the length it opened with: a dropped stream "ends" early.)
     if (!s.ended(attempt, s.resumeFrom(), (lengthNow.current || v?.duration || length) * 1000)) return
     if (partyOn()) fp!.ended()
-    else if (play?.next && !upNextDismissed) return goNext(true)
+    // (Up next put away with Cancel still plays the next episode at the end.)
+    else if (play?.next) return goNext(true)
     save(false, true)
     setPaused(true)
   }
@@ -861,6 +870,32 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
       if (loadingNow.current && e.key !== 'Escape') return
       // (A card's or a panel's button takes Space and Enter itself: Space presses "Keep trying".)
       if ((e.key === ' ' || e.key === 'Enter') && target?.closest?.('.player-loading, .player-panel')) return
+      // (Enter on the pill or the card's own buttons: the browser presses them.)
+      if (e.key === 'Enter' && target?.closest?.('.skip-intro, .up-next')) return
+      // (Enter is the player's only with nothing focused a press would go to: on Subtitles, Episodes… it
+      // presses that, as ever.)
+      const playersEnter = enterIsThePlayers(target, document.body)
+      // Up next: Esc puts it away (as Back); the first fresh arrow or Enter stops its countdown and offers
+      // Play now and Cancel (the picked one focused, so Enter or a click presses it), then Left and Right pick
+      // and Enter does it. Space still plays and pauses. (Never in a party: no card there.)
+      if (nextUp.view.shown && !partyOn()) {
+        // (A panel open over it: Esc closes the panel first.)
+        if (e.key === 'Escape' && !panel) { e.preventDefault(); cancelNextRef.current(); return }
+        const k = NEXT_UP_KEYS[e.key]
+        if (k && (k !== 'ok' || playersEnter)) {
+          e.preventDefault()
+          const does = nextUp.press(k, !e.repeat, e.timeStamp)
+          if (does === 'play') goNextRef.current(true)
+          else if (does === 'scrub') seek(10)
+          else if (does === 'stop' || does === 'pick') {
+            const i = nextUp.view.onCancel ? 1 : 0
+            setTimeout(() => document.querySelectorAll<HTMLElement>('.up-next-buttons button')[i]?.focus(), 0)
+          }
+          return
+        }
+      }
+      // Skip intro: Enter skips (it never skips by itself).
+      if (e.key === 'Enter' && playersEnter && skipShownRef.current) { e.preventDefault(); skipIntroRef.current(); return }
       wake()
       // (A held key acts once: no flicker of pause and play.)
       if (e.key === ' ' || e.key === 'k') { e.preventDefault(); if (!e.repeat) toggle() }
@@ -910,6 +945,39 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
     // (Played inside the click, as a browser needs; then lined up with the party.)
     v?.play()?.then(() => { setPartyBlocked(false); fp?.unblocked() }, () => {})
   }
+
+  // Skip intro: while the intro plays, nothing else up (a panel, Up next, a card); in a party, the host's only.
+  const skipTimes = s.skips(goodLength.current * 1000)
+  const skipShown = skipWindow(skipTimes, time * 1000, skippedIntro.current, {
+    clear: view.everStarted && !loading && !view.card && !view.ended && !elsewhere && panel == null && !partyPanel && !upNext,
+    inParty, host: !!fp?.host,
+  }).show
+  const skipShownRef = useRef(false)
+  skipShownRef.current = skipShown
+  /** To the intro's end, as any seek goes (a party's host: everyone); it stays away for this intro. */
+  const skipIntro = () => {
+    const i = s.skips(goodLength.current * 1000)?.intro
+    if (!i) return
+    skippedIntro.current = true
+    seekTo(i.endMs / 1000)
+    redrawNext(n => n + 1)
+  }
+  const skipIntroRef = useRef(skipIntro)
+  skipIntroRef.current = skipIntro
+  /** Cancel (or Esc): the card goes; the next episode still plays at the end. */
+  const cancelNext = () => { nextUp.cancel((video.current?.currentTime ?? 0) * 1000) }
+  // (A party started with the card up: put away, as the Android TV's; no card in a party.)
+  useEffect(() => { if (inParty) nextUp.party((video.current?.currentTime ?? 0) * 1000) }, [inParty, nextUp])
+  // (Full screen left with Esc: the browser takes that Esc itself, so the card goes here, as Esc would put it away.)
+  useEffect(() => {
+    const left = () => { if (!document.fullscreenElement && nextUp.view.shown) cancelNextRef.current() }
+    document.addEventListener('fullscreenchange', left)
+    return () => document.removeEventListener('fullscreenchange', left)
+  }, [nextUp])
+  const cancelNextRef = useRef(cancelNext)
+  cancelNextRef.current = cancelNext
+  const goNextRef = useRef(goNext)
+  goNextRef.current = goNext
 
   return (
     <div ref={box} className={`player${shown ? '' : ' idle'}${TOUCH ? ' touch' : ''}`} onMouseMove={TOUCH ? undefined : wake} onClick={wake} onContextMenu={noMenu}>
@@ -996,7 +1064,7 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
         }}><BackButton /></div>
       </div>
 
-      {!loading && TOUCH && upNext == null && (
+      {!loading && TOUCH && !upNext && (
         <div className="player-center">
           <button className="player-round skip" aria-label="Back 10 seconds" onClick={() => { seek(-10); wake() }}><Skip back /></button>
           {/* (Waiting for the picture: the button turns, so a stall right after a tap shows.) */}
@@ -1075,15 +1143,26 @@ function PlayerView({ type, vid, party }: { type: string; vid: string; party: Pa
         </>
       )}
 
-      {upNext != null && play?.next && !inParty && (
+      {skipShown && (
+        <button className="skip-intro" onClick={e => { e.stopPropagation(); skipIntro() }}>Skip intro</button>
+      )}
+
+      {upNext && play?.next && !inParty && (
         <div className="up-next glass">
           {play.next.thumbnail && <img src={play.next.thumbnail} alt="" onError={e => { e.currentTarget.style.display = 'none' }} />}
           <div>
             <div className="eyebrow">Up next · {play.next.episode}</div>
             <b>{play.next.name}</b>
             <div className="up-next-buttons">
-              <button className="btn primary" onClick={() => goNext(true)}>Play now{paused ? '' : ` (${upNext})`}</button>
-              <button className="btn" onClick={() => { setUpNext(null); setUpNextDismissed(true) }}>Keep watching</button>
+              {/* (Counting down: Play now is the one. A key stops it, and Left and Right pick between the two.) */}
+              <button className={`btn${upNext.onCancel ? '' : ' primary'}`} aria-pressed={!upNext.onCancel} onClick={() => goNext(true)}>
+                Play now{upNext.choosing || paused ? '' : ` (${upNext.count})`}
+              </button>
+              <button className={`btn${upNext.onCancel ? ' primary' : ''}`} aria-pressed={upNext.onCancel} onClick={cancelNext}>Cancel</button>
+            </div>
+            {/* (Said to a screen reader as it counts: when the next episode starts, or that it waits.) */}
+            <div className="sr-only" aria-live="polite" aria-atomic="true">
+              {upNext.choosing || paused ? `${play.next.episode} waits: Play now or Cancel` : `${play.next.episode} starts in ${upNext.count} seconds`}
             </div>
           </div>
         </div>

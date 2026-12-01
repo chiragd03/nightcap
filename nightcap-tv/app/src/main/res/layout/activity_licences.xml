@@ -57,7 +57,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Weather data by Open-Meteo.com  ·  Episode data from TVmaze"
+                    android:text="Weather data by Open-Meteo.com  ·  Episode data from TVmaze  ·  Skip times from SkipDB (ODbL) and TheIntroDB"
                     android:textColor="@color/muted"
                     android:textSize="9sp" />
 

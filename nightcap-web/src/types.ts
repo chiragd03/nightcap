@@ -212,6 +212,9 @@ export type Play = {
   audioPickSwitches?: number
   audioPickChecks?: number
   audioPickMs?: number
+  /** An episode's skip times are asked for once the file's length has stayed the same this long (null or
+   * absent: off on this server, never asked). */
+  skipsSteadyMs?: number | null
 }
 
 /** A file that seems not to be this one (another episode's, or far from its length): never tried by

@@ -10,6 +10,7 @@ import { limits } from './limits'
 import { pathPart } from './pathPart'
 import type { Card, Feed, Item, Page, Play, Profile } from './types'
 import { linkPath } from './player/link'
+import type { SkipAnswer } from './player/skips'
 import { ApiError, errorWords, offline, Said, type Body } from './errors'
 import { forgetKept } from './kept'
 import { relaysBody } from './partyRelays'
@@ -153,6 +154,9 @@ async function failed(res: Response, fallback: string) {
 }
 
 export const get = <T>(path: string) => call<T>(path)
+/** An episode's intro and credits times for a file [lengthMs] long (player/skips.ts). */
+export const skipTimes = (episode: string, lengthMs: number, signal: AbortSignal) =>
+  call<SkipAnswer>(`/launcher/skips/${encodeURIComponent(episode)}.json?length=${Math.round(lengthMs)}`, { signal })
 /** A page load that needs the household's admin: the owner key goes with it, when it may (ownerKeyFor). */
 const getAsAdmin = <T>(path: string) => call<T>(path, undefined, true)
 

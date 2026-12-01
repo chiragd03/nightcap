@@ -73,10 +73,13 @@ export function fit(s: Stream): Fit {
   if (isHls(s)) return s.browser === false || !hlsOk ? 'no' : 'yes'
   if (s.webUrl) return 'yes'
   const box = container(s)
-  const boxOk = box === 'mp4' || box === 'm4v' || box === 'webm' || (box === 'mkv' && support.mkv)
+  // (No name and no ending (an add-on that gives neither, behind a playback link): it may well be an MP4,
+  // so it's tried, never ruled out unseen. One that won't play fails over to the next as usual.)
+  const unknown = box === 'unknown'
+  const boxOk = unknown || box === 'mp4' || box === 'm4v' || box === 'webm' || (box === 'mkv' && support.mkv)
   if (!boxOk || !videoOk(s) || dolbyVisionOnly(s)) return 'no'
   const sound = soundOk(audioOf(s))
-  return sound === true ? 'yes' : sound === false ? 'no' : 'maybe'
+  return sound === false ? 'no' : sound === true && !unknown ? 'yes' : 'maybe'
 }
 
 /** Whether this browser plays the smart way (smartplay.ts). Chromium only (Chrome, Edge): it's the
@@ -101,7 +104,7 @@ export function whyNot(s: Stream) {
   if (s.youtube) return undefined
   if (isHls(s)) return s.browser === false ? PLAYS_ON_TV : hlsOk ? undefined : DOESNT_PLAY_HERE
   const box = container(s)
-  if (!(box === 'mp4' || box === 'm4v' || box === 'webm' || (box === 'mkv' && support.mkv))) return DOESNT_PLAY_HERE
+  if (!(box === 'unknown' || box === 'mp4' || box === 'm4v' || box === 'webm' || (box === 'mkv' && support.mkv))) return DOESNT_PLAY_HERE
   if (!videoOk(s)) return DOESNT_PLAY_HERE
   if (soundOk(audioOf(s)) === false) return DOESNT_PLAY_HERE
   return undefined

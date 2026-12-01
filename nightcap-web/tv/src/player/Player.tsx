@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { ICON_CHECK_MS, mayToggle, moving, PlayButton, TOGGLE_SETTLE_MS } from './playButton'
 import { languageName, trackLanguages, twoLetter } from '../../../src/player/languages'
 import { Progress, SAVE_EVERY_MS, SwitchMark, nearEnd, sameSubtitle, subtitleText, watchdog, type ProgressPart } from '../../../src/player/playback'
+import { NEXT_UP_AT_MS, NextUp, heldKey, skipWindow } from '../../../src/player/skips'
 import {
   BACK_NOTE_MS, COULDNT_PLAY, COULDNT_PLAY_NOW, OTHER_EPISODES, QUALITY_NAMES, SPOKEN, TRY_ANOTHER, Session, type Carry, type Tracks, type View,
 } from '../../../src/player/session'
@@ -43,8 +44,7 @@ const SCRUB_SETTLE_MS = 550
 /** A key pressed again this soon in the same direction counts as held (a TV that doesn't set e.repeat). */
 const HELD_GAP_MS = 150
 const HIDE_AFTER_MS = 4_000
-const UP_NEXT_AT_MS = 25_000
-const UP_NEXT_COUNTDOWN = 10
+const UP_NEXT_AT_MS = NEXT_UP_AT_MS
 const EARLY_EXIT_AFTER_MS = 5 * 60_000
 const EARLY_EXIT_BEFORE = 0.7
 const EXIT_CARD_MS = 6_000
@@ -188,7 +188,10 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
   const [online, setOnline] = useState<{ sub: Subtitle; cues: subs.Cue[] } | null>(null)
   const [delay, setDelay] = useState(0)
   const [fit, setFitState] = useState<Fit>('fit')
-  const [upNext, setUpNext] = useState<number | null>(null)
+  // Up next (Next Up), at the end or the credits (src/player/skips.ts), as the Android TV's.
+  const [, redrawNext] = useState(0)
+  const [nextUp] = useState(() => new NextUp(() => redrawNext(n => n + 1)))
+  const upNext = nextUp.view.shown ? nextUp.view : null
   const [rating, setRating] = useState(false)
   const [rateClosing, setRateClosing] = useState(false)
   const [earlyExit, setEarlyExit] = useState(false)
@@ -213,7 +216,10 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
   }).current
   /** Per file: whether it was opened in the wanted track, put right, and its subtitles picked. */
   const perFile = useRef({ attempt: -1, opened: false, corrected: false, subsPicked: false })
-  const upNextDismissed = useRef(false)
+  /** Skip intro pressed for this intro: it stays away until playback is past the intro, or back before it. */
+  const skippedIntro = useRef(false)
+  /** The last key pressed (whether the next is a held one: the scrub's test). */
+  const lastKey = useRef({ key: '', at: 0 })
   const ratingAsked = useRef(false)
   const closeAfterRating = useRef(false)
   const ended = useRef(false)
@@ -556,6 +562,9 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
       // (Switching tracks, it may play on from where it was for a moment: where it got to stays.)
       if (switchMark.time(ses, ms / 1000)) ses.time(att, ms)
       if (scrubTarget.current == null) setTime(ms)
+      // (Skip intro's times, asked once the length has stayed the same a while; the button's window.)
+      ses.skipsTick(att, ms, lengthNow.current)
+      skippedIntro.current = skipWindow(ses.skips(lengthNow.current), ms, skippedIntro.current).skipped
       // (Only once it plays: an ad's or an opening file's time isn't the film's end. In a party nothing
       // comes next by itself: the host picks what's next.)
       if (playingNow() && !partyOn()) checkUpNext(ms)
@@ -603,7 +612,8 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
       if (!ses.ended(att, ses.resumeFrom(), duration())) return
       // (In a party nothing more is followed: the host picks what's next.)
       if (partyOn()) fp!.ended()
-      else if (now.current.view.play?.next && !upNextDismissed.current) return playNext(true)
+      // (Up next put away with Cancel still plays the next episode at the end.)
+      else if (now.current.view.play?.next) return playNext(true)
       save(true)
       saidBye.current = true
       // The rating card is up, unanswered: it stays its full time on the last picture, and the player
@@ -887,25 +897,57 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
     // In the last few minutes, the next episode's sources are found ahead of time.
     nearEnd(session.current, p?.next?.id, left / 1000)
     if (!p?.next) return
-    const inEnd = left <= UP_NEXT_AT_MS
-    const shown = now.current.upNext != null
-    if (inEnd && !shown && !upNextDismissed.current && scrubTarget.current == null && !now.current.panel) setUpNext(UP_NEXT_COUNTDOWN)
-    else if (!inEnd && shown) hideUpNext()
-    else if (!inEnd) upNextDismissed.current = false
+    // (Where it shows: 25 s before the end, or where the credits start when that's sooner. Once shown, its
+    // point stays for the episode; gone back before it, it goes.)
+    const was = nextUp.view.shown
+    nextUp.tick(t, len, session.current.skips(lengthNow.current), { started: playingNow(), mayShow: scrubTarget.current == null && !now.current.panel })
+    if (was && !nextUp.view.shown) focusEl(timeline.current)
   }
 
-  function hideUpNext() {
-    setUpNext(null)
+  /** Cancel (or Back): the card goes, and stays away unless playback goes back before it; the next
+   * episode still plays when this one ends. */
+  function cancelUpNext() {
+    nextUp.cancel(engine.current?.time() ?? 0)
     focusEl(timeline.current)
   }
 
-  // Up next's countdown, only while it plays.
+  // (A party started with the card up: put away, as the Android TV's; no card in a party.)
+  useEffect(() => { if (inParty) nextUp.party(engine.current?.time() ?? 0) }, [inParty])
+
+  // Up next's countdown, only while it plays; stopped by a key, it waits for Play now or Cancel.
+  const counting = !!upNext && !upNext.choosing, count = upNext?.count
   useEffect(() => {
-    if (upNext == null || paused || view.loading) return
-    if (upNext <= 0) { playNext(); return }
-    const t = setTimeout(() => setUpNext(n => (n == null ? n : n - 1)), 1000)
+    if (!counting || paused || view.loading) return
+    const t = setTimeout(() => { if (nextUp.second()) playNext() }, 1000)
     return () => clearTimeout(t)
-  }, [upNext, paused, view.loading])
+  }, [counting, count, paused, view.loading])
+
+  // ---------- Skip intro ----------
+
+  /** Whether "Skip intro" shows: the intro playing, nothing else up (the controls, a panel, Up next, a card,
+   * a jump); in a party, the host's only. */
+  function skipShownNow() {
+    const n = now.current, ses = session.current
+    return skipWindow(ses.skips(lengthNow.current), engine.current?.time() ?? 0, skippedIntro.current, {
+      clear: playingNow() && !n.view.loading && !n.controls && !n.panel && !partyPanelOpen.current && !nextUp.view.shown && !n.rating &&
+        !n.earlyExit && scrubTarget.current == null && !isAsking(),
+      inParty: partyOn(), host: !!fp?.host,
+    }).show
+  }
+
+  /** OK on "Skip intro": to the intro's end, the way a scrub goes there (a party's host: everyone). */
+  function skipIntro() {
+    const i = session.current.skips(lengthNow.current)?.intro
+    if (!i) return
+    skippedIntro.current = true
+    clearTimeout(timers.scrub)
+    scrubTarget.current = null
+    setScrubTo(null)
+    redraw(x => x + 1)
+    if (partyOn()) { fp!.intent({ kind: 'seekTo', ms: i.endMs }); return }
+    switchMark.clear()
+    engine.current?.seek(i.endMs)
+  }
 
   /** Whether the end has been reached: the episode counts as finished (Next episode pressed in the credits). */
   const inCredits = () => { const len = duration(); return len > 0 && len - (engine.current?.time() ?? 0) <= UP_NEXT_AT_MS }
@@ -1222,6 +1264,9 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
   useKeys((key, ev) => {
     const ses = session.current, e = engine.current
     const n = now.current
+    // (Held: the browser's repeat, or the same key again within HELD_GAP_MS, as a TV may not set repeat; every
+    // key counted, so one held since before Up next came is still held on it.)
+    const held = heldKey(lastKey.current, key, Date.now(), ev.repeat, HELD_GAP_MS)
     // 1. Play on TV is asking over the video: its keys are its own.
     if (isAsking()) return
     // 2. "Couldn't play this right now." / "Play one anyway?": its own keys; Back leaves.
@@ -1268,16 +1313,22 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
       }
       return true
     }
-    // 6. Up next: OK plays it; Back dismisses it; Left or Rewind dismiss it and go on; Right or Fast
-    // forward skip on towards it, Up next staying; play and pause work, Up next staying (its Play
-    // button is the one OK presses, whatever the controls show).
-    if (n.upNext != null) {
-      if (key === 'ok') { playNext(); return true }
-      if (key === 'back') { upNextDismissed.current = true; hideUpNext(); return true }
-      if (key === 'left' || key === 'rw') { upNextDismissed.current = true; hideUpNext() }
-      else if (key === 'right' || key === 'ff') { scrub(1, ev); return true }
+    // 6. Up next: Back puts it away (the next episode still plays at the end); Rewind puts it away and goes
+    // back; play and pause work, Up next staying; Fast forward skips on towards it, Up next staying. The
+    // first fresh arrow or OK stops its countdown and offers Play now and Cancel; then Left and Right pick
+    // and OK does it (a held key stops nothing: a held Right skips on as before). Anything else: nothing.
+    if (n.upNext && !partyOn()) {
+      if (key === 'back') { cancelUpNext(); return true }
+      if (key === 'rw') cancelUpNext()
       else if (key === 'playpause' || key === 'play' || key === 'pause') { mediaKey(key); return true }
-      else return true
+      else if (key === 'ff') { scrub(1, ev); return true }
+      else if (key === 'up' || key === 'down' || key === 'left' || key === 'right' || key === 'ok') {
+        const does = nextUp.press(key, !held, ev.timeStamp)
+        if (does === 'play') playNext()
+        else if (does === 'cancel') focusEl(timeline.current)
+        else if (does === 'scrub') scrub(1, ev)
+        return true
+      } else return true
     }
     // 7. The media keys.
     if (key === 'playpause' || key === 'play' || key === 'pause') { mediaKey(key); return true }
@@ -1303,7 +1354,8 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
     if (!n.controls) {
       if (key === 'left') scrub(-1, ev)
       else if (key === 'right') scrub(1, ev)
-      else if (key === 'ok') togglePause()
+      // (While "Skip intro" shows, OK skips; Down still opens the controls.)
+      else if (key === 'ok') { if (skipShownNow()) skipIntro(); else togglePause() }
       else if (key === 'up') setControls(true)
       else if (key === 'down') { setControls(true); setTimeout(() => focusEl(chip('subtitles')), 0) }
       else if (key === 'back') {
@@ -1421,13 +1473,18 @@ function PlayerView({ type, id, name, episode, art, binge = null, source = { ori
 
       {panel && <PanelView which={panel.which} rows={rows} chips={chips.current} season={parts[1]} />}
 
-      {upNext != null && play?.next && (
+      {skipShownNow() && <div className="skip-intro" aria-label="Skip intro">Skip intro</div>}
+
+      {upNext && play?.next && !inParty && (
         <div className="up-next">
           {play.next.thumbnail && <img src={play.next.thumbnail} alt="" onError={ev => { ev.currentTarget.style.display = 'none' }} />}
           <div>
             <span className="up-next-label">Up next</span>
             <b>{`${play.next.episode}  ·  ${play.next.name}`}</b>
-            <button className="player-chip focused" tabIndex={-1}>▶  Play now  ·  {upNext}</button>
+            <span className="up-next-buttons">
+              <button className={`player-chip${upNext.onCancel ? '' : ' focused'}`} tabIndex={-1}>{upNext.choosing ? '▶  Play now' : `▶  Play now  ·  ${upNext.count}`}</button>
+              {upNext.choosing && <button className={`player-chip${upNext.onCancel ? ' focused' : ''}`} tabIndex={-1}>Cancel</button>}
+            </span>
           </div>
         </div>
       )}

@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 # Kept in the database (after a profile's "<id>|", for the pages that are its own).
 KEPT = ("launcher", "browse:", "title:", "similar:", "similarpool:", "person:", "preview:", "quick:", "smart:",
         "cinemeta:", "discover:", "netflix_top10", "lookup:", "lang:", "imdb:", "extras:", "weather:", "tvmaze:",
-        "ready:", "pool:", "anime_top:", "found:", "seasonlength:")
+        "ready:", "pool:", "anime_top:", "found:", "seasonlength:", "skips:")
 _PROFILE = re.compile(r"^[0-9a-f-]{36}\|")
 _DROPPED = object()
 # "Not in the database either", remembered a minute so a key that's often asked for and rarely

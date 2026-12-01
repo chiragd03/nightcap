@@ -189,6 +189,8 @@ def _check():
         raise BadSetting("app.tag_prefix is empty: every release (the setup tool's too) would count as the app's")
     if not S.security.pin_min_digits <= S.security.pin_max_digits:
         raise BadSetting("security.pin_min_digits is over pin_max_digits")
+    if S.skips.credits_last_percent > S.playback.next_episode_lookup_percent:
+        warn("skips.credits_last_percent is over playback.next_episode_lookup_percent: Next Up could start the next episode before its sources are looked up")
 
 
 _check()

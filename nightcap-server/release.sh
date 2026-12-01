@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One server release. Everything is built and checked first; then, in this order:
 #   1. the private extensions bundle and its signature (named by version, so older servers ignore them);
-#   2. the public image on Docker Hub (checked to hold no private code), then :latest;
+#   2. the public image on Docker Hub (checked to hold no private code) as :<version>, then :latest (no other tags);
 #   3. server.json in each releases repo raised to this server's version (VERSION in nightcap/version.py).
 # The private half comes from nightcap-server/release.local.env, which git ignores (see release.env.example):
 # without it, only the public image and the public server.json are released.
@@ -68,8 +68,8 @@ echo "Public web and TV builds: no private code"
 
 say "Building the public image"
 docker buildx build --platform linux/amd64 --provenance=false -f nightcap-server/Dockerfile \
-  -t "$IMAGE:$COMMIT" --load . >/dev/null
-docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE:$COMMIT" -c 'test ! -e /app/nightcap/private' \
+  -t "$IMAGE:$VERSION" --load . >/dev/null
+docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE:$VERSION" -c 'test ! -e /app/nightcap/private' \
   || fail "the image contains nightcap/private"
 echo "Image built: no private folder"
 
@@ -131,10 +131,10 @@ if [ "$PRIVATE" = 1 ]; then
 fi
 
 say "Public image"
-docker push -q "$IMAGE:$COMMIT" >/dev/null
-docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$COMMIT" >/dev/null
-DIGEST=$(docker buildx imagetools inspect --raw "$IMAGE:$COMMIT" | shasum -a 256 | cut -d' ' -f1)
-echo "Pushed $IMAGE:$COMMIT (sha256:$DIGEST); latest points to it"
+docker push -q "$IMAGE:$VERSION" >/dev/null
+docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$VERSION" >/dev/null
+DIGEST=$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | shasum -a 256 | cut -d' ' -f1)
+echo "Pushed $IMAGE:$VERSION (sha256:$DIGEST, from $COMMIT); latest points to it"
 
 say "server.json -> $VERSION"
 for repo in "$PUBLIC_REPO" ${PRIVATE_REPO:+"$PRIVATE_REPO"}; do

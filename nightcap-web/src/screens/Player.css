@@ -159,6 +159,32 @@
 @media (hover: hover) { .player-chip:hover { background: var(--text); color: var(--ink); } }
 .player-chip.on { box-shadow: inset 0 0 0 1.5px var(--lamp); }
 
+/* ---------- Skip intro: a solid white pill, bottom right (above the controls while they show) ---------- */
+
+.skip-intro {
+  position: absolute;
+  right: clamp(20px, 3vw, 40px);
+  bottom: 170px;
+  z-index: 4;
+  height: 44px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 22px;
+  background: rgba(255, 255, 255, 0.96);
+  color: var(--ink);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  transition: bottom var(--dur, 0.2s), transform 0.15s;
+  animation: skip-in 0.2s both;
+}
+.player.idle .skip-intro { bottom: clamp(24px, 5vh, 48px); }
+.skip-intro:hover { transform: scale(1.04); }
+.skip-intro:focus-visible { outline: 2px solid var(--lamp); outline-offset: 3px; }
+@keyframes skip-in { from { opacity: 0; } }
+
 /* ---------- Up next ---------- */
 
 .up-next {
@@ -177,6 +203,7 @@
 .up-next b { display: block; margin: 4px 0 12px; font-size: 18px; }
 .up-next-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .up-next .btn { padding: 9px 16px; }
+.up-next .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- Side panel: subtitles and sources ---------- */
 
@@ -272,6 +299,7 @@
   @keyframes sheet-in { from { opacity: 0; transform: translateY(24px); } }
   .up-next { bottom: 210px; }
   .up-next img { width: 120px; }
+  .skip-intro { bottom: 210px; }
 }
 
 /* Nothing plays here: the other ways, under the note. */
@@ -382,6 +410,7 @@
   .up-next { left: 12px; right: 12px; width: auto; bottom: calc(150px + env(safe-area-inset-bottom, 0px)); padding: 12px; gap: 12px; }
   .up-next img { width: 104px; }
   .up-next b { font-size: 15px; margin-bottom: 10px; }
+  .skip-intro { right: 12px; bottom: calc(150px + env(safe-area-inset-bottom, 0px)); height: 40px; padding: 0 20px; font-size: 14px; }
 }
 
 /* Short (a phone on its side): everything closer to the edges, so the picture shows. */
