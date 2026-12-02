@@ -1,5 +1,6 @@
 <p align="center">
-  <img src=".github/assets/banner.png" alt="Nightcap: your own streaming server, one command" width="100%">
+  <a href="https://youtu.be/wAHshFDrQ2c"><img src=".github/assets/readme-loop.webp" alt="Nightcap: Who's watching on the TV, each person's own Home, then friends in three homes watching together and cheering at the same moment. Click for the 70-second film." width="100%"></a>
+  <br><sub>▶ <a href="https://youtu.be/wAHshFDrQ2c">Watch the 70-second film</a></sub>
 </p>
 
 <p align="center">
@@ -10,8 +11,11 @@
 
 <p align="center">
   <b>Nightcap is a free, self-hosted streaming system for the whole house.</b><br>
-  One command sets up the server. Everyone at home gets their own Home on the TV, the laptop and the phone.
+  One command sets up the server. Everyone at home gets their own Home on the TV, the laptop and the phone,<br>
+  and you can watch together with friends in other homes, at the same moment.
 </p>
+
+<p align="center"><sub>If you'd use it, a ⭐ helps other people find it.</sub></p>
 
 <p align="center">
   <a href="#install">Install</a> ·
@@ -79,7 +83,7 @@ Run `nightcap` again any time to see the server's status and logs, and to update
 - **Play on TV.** Pick a film on your phone or laptop and press *Play on TV*. The TV asks once, then plays.
 - **Watch party.** Watch with friends in other homes: send a 6-digit code, and a 3, 2, 1 starts every screen together. Each home plays its own copy, so no video goes between homes. Up to 10 screens, on any of the apps, and friends anywhere through a free relay on Cloudflare that the setup tool puts up for you.
 - **Live TV.** Your channel lists in one guide with logos and a live preview, events with more than one camera, and channel up and down on the remote.
-- **A player that heals itself.** Sources are ranked by language and quality, dead files are skipped in seconds, and it picks up from the same second if a stream drops.
+- **A player that keeps going.** Sources are ranked by language and quality, dead files are skipped in seconds, and it picks up from the same second if a stream drops.
 - **Bring your own AI, optional.** Add an AI key for picks and Smart Search, with a monthly limit you set. Nightcap works without one too.
 - **Your server, your data.** Your household's watching stays on the server you run.
 
